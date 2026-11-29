@@ -347,7 +347,10 @@ func TestToolsCommand_MCPReloadPreservesClientLifecycle(t *testing.T) {
 			}
 			original, _ := registry.Get("example__lookup")
 			least := llm.MinContext(sys.GetConfig(), registry)
-			mocktest.SetConfig(t, sys, func(c *config.Configuration) { c.Session.MaxContext = least })
+			mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+				c.Session.MaxContext = least
+				c.Bot.Tools = []string{configPath}
+			})
 			if rejected {
 				setDescription(strings.Repeat("Large replacement schema. ", 1000))
 			}
@@ -469,10 +472,40 @@ func TestToolsCommand_AddJailAndAllowedPaths(t *testing.T) {
 		}
 	})
 
-	// 4. Configured tool in cfg.Bot.Tools is allowed to reload.
+	// 4. Configured tool in cfg.Bot.Tools is allowed to reload (including canonicalized/symlinked MCP JSON paths).
 	t.Run("configured_tool_allowed", func(t *testing.T) {
 		if err := validateToolAddSpec(outsideScript, sys.GetConfig(), sys.GetToolRegistry(), nil); err != nil {
 			t.Fatalf("expected configured tool spec to pass validation, got: %v", err)
+		}
+	})
+	t.Run("configured_mcp_json_canonical_path_allowed", func(t *testing.T) {
+		mcpJSON := filepath.Join(outsideDir, "mcp.json")
+		if err := os.WriteFile(mcpJSON, []byte(`{"mcpServers":{}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		mcpLink := filepath.Join(t.TempDir(), "mcp-link.json")
+		if err := os.Symlink(mcpJSON, mcpLink); err != nil {
+			t.Fatal(err)
+		}
+		mcpReal, err := filepath.EvalSymlinks(mcpJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sysMCP := mocktest.NewMockSystem(t)
+		mocktest.SetConfig(t, sysMCP, func(c *config.Configuration) {
+			c.Bot.Tools = []string{mcpJSON}
+		})
+		for _, candidate := range []string{mcpJSON, mcpReal, mcpLink} {
+			if err := validateToolAddSpec(candidate, sysMCP.GetConfig(), sysMCP.GetToolRegistry(), nil); err != nil {
+				t.Fatalf("expected configured MCP config %q to pass validation, got: %v", candidate, err)
+			}
+		}
+		unconfiguredJSON := filepath.Join(outsideDir, "other.json")
+		if err := os.WriteFile(unconfiguredJSON, []byte(`{"mcpServers":{}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateToolAddSpec(unconfiguredJSON, sysMCP.GetConfig(), sysMCP.GetToolRegistry(), nil); err == nil {
+			t.Fatalf("expected unconfigured MCP config %q to be rejected", unconfiguredJSON)
 		}
 	})
 }
