@@ -238,13 +238,12 @@ func TestIdleConversationsPrunedFromActiveMapUnderZeroTTL(t *testing.T) {
 
 			m.mu.Lock()
 			activeConvs := len(m.convs)
-			activeStored := len(m.convsByStored)
 			recentCount := len(m.recent)
 			recentListLen := m.recentList.Len()
 			m.mu.Unlock()
 
-			if activeConvs != 0 || activeStored != 0 {
-				t.Fatalf("idle maps not pruned: convs=%d convsByStored=%d, want 0", activeConvs, activeStored)
+			if activeConvs != 0 {
+				t.Fatalf("idle maps not pruned: convs=%d, want 0", activeConvs)
 			}
 			if recentCount != 10 || recentListLen != 10 {
 				t.Fatalf("recent LRU exceeded bound: map=%d list=%d, want 10", recentCount, recentListLen)
@@ -289,12 +288,11 @@ func TestFailedEnterAndOpenDoNotLeakConvs(t *testing.T) {
 
 	m.mu.Lock()
 	activeConvs := len(m.convs)
-	activeStored := len(m.convsByStored)
 	_, ghostInRecent := m.recent[sessionName("ghost-1")]
 	m.mu.Unlock()
 
-	if activeConvs != 0 || activeStored != 0 {
-		t.Fatalf("failed enter leaked active maps: convs=%d convsByStored=%d", activeConvs, activeStored)
+	if activeConvs != 0 {
+		t.Fatalf("failed enter leaked active map: convs=%d", activeConvs)
 	}
 	if ghostInRecent {
 		t.Fatal("pre-canceled key leaked into recent cache")
@@ -310,25 +308,51 @@ func TestFailedEnterAndOpenDoNotLeakConvs(t *testing.T) {
 		t.Fatal("expected error opening on closed store")
 	}
 	m2.mu.Lock()
-	c2, s2, r2 := len(m2.convs), len(m2.convsByStored), len(m2.recent)
+	c2, r2 := len(m2.convs), len(m2.recent)
 	m2.mu.Unlock()
-	if c2 != 0 || s2 != 0 || r2 != 0 {
-		t.Fatalf("failed open leaked state: convs=%d convsByStored=%d recent=%d", c2, s2, r2)
+	if c2 != 0 || r2 != 0 {
+		t.Fatalf("failed open leaked state: convs=%d recent=%d", c2, r2)
 	}
 }
 
-func TestPruneIdleRespectsConcurrentReopenSequence(t *testing.T) {
-	m := testMemory(t, Config{TTL: time.Minute})
-	storeHistory(t, m, "#chan")
+func TestExpireDoesNotDeleteConversationUpdatedAfterListSummaries(t *testing.T) {
+	m := testMemory(t, Config{TTL: 40 * time.Millisecond})
+	storeHistory(t, m, "alice|")
+	// Wait past TTL so ListSummaries sees "alice|" as expired.
+	time.Sleep(60 * time.Millisecond)
 
-	_, beforeSeq := m.snapshotForExpire(sessionName("#chan"))
-	// Simulate a reopen occurring after expire snapshotted beforeSeq.
-	storeHistory(t, m, "#chan")
+	hookRan := false
+	m.beforeExpireDelete = func(storedName string) {
+		if storedName != sessionName("alice|") {
+			return
+		}
+		hookRan = true
+		// Complete an entire fresh turn between ListSummaries and Delete:
+		// updates LastUsed to now, closes, and releases (refs == 0).
+		if err := m.With(context.Background(), "alice|", func(c *Conversation) {
+			if err := c.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "fresh message"}}); err != nil {
+				t.Errorf("append in hook failed: %v", err)
+			}
+		}); err != nil {
+			t.Errorf("turn in hook failed: %v", err)
+		}
+	}
 
-	// Stale pruneIdle must not evict the newly opened entry.
-	m.pruneIdle(sessionName("#chan"), beforeSeq)
-	if keys := m.Keys(); len(keys) != 1 || keys[0] != "#chan" {
-		t.Fatalf("stale pruneIdle clobbered reopened key: keys=%v", keys)
+	if err := m.expire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !hookRan {
+		t.Fatal("beforeExpireDelete hook did not run for expired candidate")
+	}
+
+	// The freshly updated conversation must NOT have been wiped.
+	requireExists(t, m, "alice|", true)
+	if keys := m.Keys(); len(keys) != 1 || keys[0] != "alice|" {
+		t.Fatalf("freshly updated key was pruned from Keys(): %v", keys)
+	}
+	snap, err := m.Inspect(context.Background(), "alice|")
+	if err != nil || !snap.Exists || len(snap.Messages) != 1 || snap.Messages[0].Content != "fresh message" {
+		t.Fatalf("fresh conversation data lost: snap=%+v err=%v", snap, err)
 	}
 }
 
@@ -442,11 +466,10 @@ func TestConcurrentWithScratchInspectExpireSetTTLAndCloseRace(t *testing.T) {
 
 	m.mu.Lock()
 	activeConvs := len(m.convs)
-	activeStored := len(m.convsByStored)
 	recentCount := len(m.recent)
 	m.mu.Unlock()
-	if activeConvs != 0 || activeStored != 0 {
-		t.Fatalf("active maps non-empty after concurrent stress: convs=%d convsByStored=%d", activeConvs, activeStored)
+	if activeConvs != 0 {
+		t.Fatalf("active map non-empty after concurrent stress: convs=%d", activeConvs)
 	}
 	if recentCount > 8 {
 		t.Fatalf("recent LRU exceeded cap 8: got %d", recentCount)
@@ -492,7 +515,7 @@ func TestWithBoundsWaitersAndReleasesCanceledWaiters(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			m.mu.Lock()
-			c := m.convs["#busy"]
+			c := m.convs[sessionName("#busy")]
 			refs := 0
 			if c != nil {
 				refs = c.refs
@@ -535,9 +558,9 @@ func TestWithBoundsWaitersAndReleasesCanceledWaiters(t *testing.T) {
 	}
 
 	m.mu.Lock()
-	activeConvs, activeStored := len(m.convs), len(m.convsByStored)
+	activeConvs := len(m.convs)
 	m.mu.Unlock()
-	if activeConvs != 0 || activeStored != 0 {
-		t.Fatalf("active maps leaked after waiters drained: convs=%d convsByStored=%d", activeConvs, activeStored)
+	if activeConvs != 0 {
+		t.Fatalf("active map leaked after waiters drained: convs=%d", activeConvs)
 	}
 }

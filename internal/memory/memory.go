@@ -102,7 +102,6 @@ type recentEntry struct {
 	key        string
 	usage      ContextUsage
 	hasUsage   bool
-	seq        uint64
 }
 
 // Memory holds one conversation per key, one turn at a time.
@@ -115,14 +114,12 @@ type Memory struct {
 	maxWaiters       int
 	maxCachedKeys    int
 
-	// mu guards active turn slots (convs / convsByStored) and the bounded
-	// idle metadata LRU (recent / recentList / openSeq). Never held across I/O.
-	mu            sync.Mutex
-	convs         map[string]*Conversation
-	convsByStored map[string]*Conversation
-	recent        map[string]*list.Element
-	recentList    *list.List
-	openSeq       uint64
+	// mu guards active turn slots (convs, keyed by storedName) and the bounded
+	// idle metadata LRU (recent / recentList). Never held across I/O.
+	mu         sync.Mutex
+	convs      map[string]*Conversation
+	recent     map[string]*list.Element
+	recentList *list.List
 
 	now func() time.Time
 
@@ -131,10 +128,11 @@ type Memory struct {
 	ttlGen atomic.Uint64
 
 	// sweepMu serializes expiry sweeps without blocking open() or SetTTL().
-	sweepMu   sync.Mutex
-	cancel    context.CancelFunc
-	done      chan struct{}
-	closeOnce sync.Once
+	sweepMu            sync.Mutex
+	beforeExpireDelete func(storedName string) // test hook invoked between ListSummaries and expireOne
+	cancel             context.CancelFunc
+	done               chan struct{}
+	closeOnce          sync.Once
 }
 
 func resolveLimit(configured, fallback int) int {
@@ -170,7 +168,6 @@ func New(cfg Config) (*Memory, error) {
 		maxWaiters:       resolveLimit(cfg.MaxWaiters, defaultMaxWaiters),
 		maxCachedKeys:    resolveLimit(cfg.MaxCachedKeys, defaultMaxCachedKeys),
 		convs:            make(map[string]*Conversation),
-		convsByStored:    make(map[string]*Conversation),
 		recent:           make(map[string]*list.Element),
 		recentList:       list.New(),
 		now:              now,
@@ -215,9 +212,9 @@ func (m *Memory) Keys() []string {
 	for _, elem := range m.recent {
 		seen[elem.Value.(*recentEntry).key] = struct{}{}
 	}
-	for key, conv := range m.convs {
+	for _, conv := range m.convs {
 		if conv.opened {
-			seen[key] = struct{}{}
+			seen[conv.key] = struct{}{}
 		}
 	}
 	keys := make([]string, 0, len(seen))
@@ -233,7 +230,7 @@ func (m *Memory) Keys() []string {
 func (m *Memory) PeekContextUsage(key string) (ContextUsage, bool) {
 	storedName := sessionName(key)
 	m.mu.Lock()
-	conv := m.convs[key]
+	conv := m.convs[storedName]
 	var cached recentEntry
 	var hasCached bool
 	if elem, ok := m.recent[storedName]; ok {
@@ -338,7 +335,7 @@ func (m *Memory) acquireConversation(key string) (*Conversation, error) {
 	storedName := sessionName(key)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	conversation, ok := m.convs[key]
+	conversation, ok := m.convs[storedName]
 	if !ok {
 		conversation = &Conversation{
 			owner:      m,
@@ -346,22 +343,49 @@ func (m *Memory) acquireConversation(key string) (*Conversation, error) {
 			storedName: storedName,
 			turn:       make(chan struct{}, 1),
 		}
-		m.convs[key] = conversation
-		m.convsByStored[storedName] = conversation
-	} else if m.maxWaiters > 0 && conversation.refs >= 1+m.maxWaiters {
-		return nil, ErrConversationBusy
+		m.convs[storedName] = conversation
+	} else {
+		if m.maxWaiters > 0 && conversation.refs >= 1+m.maxWaiters {
+			return nil, ErrConversationBusy
+		}
+		if conversation.key == "" {
+			conversation.key = key
+		}
 	}
 	conversation.refs++
 	return conversation, nil
+}
+
+// tryLockForExpire acquires an exclusive per-key turn slot for storedName if it is
+// currently idle in this process. It never blocks active keys or other conversations.
+func (m *Memory) tryLockForExpire(storedName string) (func(), bool) {
+	m.mu.Lock()
+	if _, exists := m.convs[storedName]; exists {
+		m.mu.Unlock()
+		return nil, false
+	}
+	slot := &Conversation{
+		owner:      m,
+		storedName: storedName,
+		turn:       make(chan struct{}, 1),
+		refs:       1,
+	}
+	slot.turn <- struct{}{}
+	m.convs[storedName] = slot
+	m.mu.Unlock()
+
+	return func() {
+		slot.leave()
+		m.releaseConversation(slot)
+	}, true
 }
 
 func (m *Memory) releaseConversation(conversation *Conversation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	conversation.refs--
-	if conversation.refs == 0 && m.convs[conversation.key] == conversation {
-		delete(m.convs, conversation.key)
-		delete(m.convsByStored, conversation.storedName)
+	if conversation.refs == 0 && m.convs[conversation.storedName] == conversation {
+		delete(m.convs, conversation.storedName)
 	}
 }
 
@@ -380,15 +404,12 @@ func (m *Memory) recordRecent(conv *Conversation, usage ContextUsage, hasUsage b
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	conv.opened = true
-	m.openSeq++
-	seq := m.openSeq
 	storedName := conv.storedName
 	if elem, ok := m.recent[storedName]; ok {
 		entry := elem.Value.(*recentEntry)
 		entry.key = conv.key
 		entry.usage = usage
 		entry.hasUsage = hasUsage
-		entry.seq = seq
 		m.recentList.MoveToFront(elem)
 		return
 	}
@@ -397,7 +418,6 @@ func (m *Memory) recordRecent(conv *Conversation, usage ContextUsage, hasUsage b
 		key:        conv.key,
 		usage:      usage,
 		hasUsage:   hasUsage,
-		seq:        seq,
 	}
 	elem := m.recentList.PushFront(entry)
 	m.recent[storedName] = elem
@@ -413,12 +433,10 @@ func (m *Memory) recordRecent(conv *Conversation, usage ContextUsage, hasUsage b
 func (m *Memory) updateRecentUsage(storedName, key string, usage ContextUsage, hasUsage bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.openSeq++
 	if elem, ok := m.recent[storedName]; ok {
 		entry := elem.Value.(*recentEntry)
 		entry.usage = usage
 		entry.hasUsage = hasUsage
-		entry.seq = m.openSeq
 		m.recentList.MoveToFront(elem)
 		return
 	}
@@ -427,7 +445,6 @@ func (m *Memory) updateRecentUsage(storedName, key string, usage ContextUsage, h
 		key:        key,
 		usage:      usage,
 		hasUsage:   hasUsage,
-		seq:        m.openSeq,
 	}
 	elem := m.recentList.PushFront(entry)
 	m.recent[storedName] = elem
@@ -440,28 +457,13 @@ func (m *Memory) updateRecentUsage(storedName, key string, usage ContextUsage, h
 	}
 }
 
-func (m *Memory) snapshotForExpire(storedName string) (active bool, seq uint64) {
+// pruneIdle removes storedName from the idle metadata cache in O(1).
+// Callers must hold the per-key expire slot for storedName.
+func (m *Memory) pruneIdle(storedName string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if conv, ok := m.convsByStored[storedName]; ok && conv.refs > 0 {
-		return true, m.openSeq
-	}
-	return false, m.openSeq
-}
-
-// pruneIdle removes storedName from the idle metadata cache in O(1) if it is
-// not active and has not been reopened since beforeSeq.
-func (m *Memory) pruneIdle(storedName string, beforeSeq uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if conv, ok := m.convsByStored[storedName]; ok && conv.refs > 0 {
-		return
-	}
 	elem, ok := m.recent[storedName]
 	if !ok {
-		return
-	}
-	if elem.Value.(*recentEntry).seq > beforeSeq {
 		return
 	}
 	m.recentList.Remove(elem)
