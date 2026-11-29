@@ -3,6 +3,7 @@ package commands
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexschlessinger/pollytool/messages"
 
@@ -96,4 +97,45 @@ func TestStats_StatelessDoesNotAllocateOrBlockBehindActiveTurn(t *testing.T) {
 			t.Fatalf("stateless /stats while busy reply = %q", reader.LastReply())
 		}
 	}, nil)
+}
+
+func TestStats_ExpiredConversationDoesNotResurrectStaleUsage(t *testing.T) {
+	now := time.Now()
+	mem, err := memory.New(memory.Config{
+		Budget: 1000,
+		TTL:    10 * time.Minute,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mem.Close)
+
+	sys := mocktest.NewMockSystem(t)
+	sys.Memory = mem
+	ctx := mocktest.NewMockContext().WithSystem(sys)
+
+	// Seed conversation and record usage before TTL expiry.
+	_ = core.WithConversation(ctx, "seed", func(turn *core.Turn) {
+		_ = turn.Conversation.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "(nick:alice) hi"}})
+		turn.Conversation.SetUsage(memory.ContextUsage{EstimatedTokens: 650, Budget: 1000})
+	}, nil)
+
+	cmd := &StatsCommand{}
+	cmd.Execute(ctx)
+	if !strings.Contains(ctx.LastReply(), "last completed input: ~650/1000 tokens") {
+		t.Fatalf("pre-expiry /stats reply = %q", ctx.LastReply())
+	}
+
+	// Advance clock past TTL without running the background expiry sweep.
+	now = now.Add(11 * time.Minute)
+	expiredCtx := mocktest.NewMockContext().WithSystem(sys)
+	cmd.Execute(expiredCtx)
+	reply := expiredCtx.LastReply()
+	if !strings.Contains(reply, "last completed input: no completed request") {
+		t.Fatalf("expired /stats resurrected stale usage: %q", reply)
+	}
+	if !strings.Contains(reply, "stored messages: 0") {
+		t.Fatalf("expired /stats reported non-zero messages: %q", reply)
+	}
 }

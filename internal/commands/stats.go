@@ -74,7 +74,7 @@ func (c *StatsCommand) Execute(ctx core.ChatContextInterface) {
 	}
 
 	usage, hasUsage := snap.Usage, snap.HasUsage
-	if !hasUsage {
+	if !hasUsage && snap.Exists && len(snap.Messages) > 0 {
 		usage, hasUsage = core.PeekConversationUsage(ctx)
 	}
 	compacted := snap.Compacted
