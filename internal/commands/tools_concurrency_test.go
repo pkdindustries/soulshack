@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/alexschlessinger/pollytool/tools"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestToolsCommand_LiveLoadDoesNotBlockConfigReaders(t *testing.T) {

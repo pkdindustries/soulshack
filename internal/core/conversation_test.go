@@ -9,7 +9,7 @@ import (
 	"github.com/alexschlessinger/pollytool/messages"
 
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestConversationQueuesTurnsAndKeepsTheTranscript(t *testing.T) {
@@ -23,7 +23,12 @@ func TestConversationQueuesTurnsAndKeepsTheTranscript(t *testing.T) {
 		defer cancel()
 		waiting := mocktest.NewMockContext().WithSystem(sys).WithContext(waitCtx)
 		timedOut := false
-		core.WithConversation(waiting, "queued", func(*core.Turn) { t.Fatal("queued turn ran before the first finished") }, func() { timedOut = true })
+		core.WithConversation(waiting, "queued", func(*core.Turn) { t.Fatal("queued turn ran before the first finished") }, func(err error) {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("expected DeadlineExceeded, got %v", err)
+			}
+			timedOut = true
+		})
 		if !timedOut {
 			t.Fatal("queued turn did not report a timeout")
 		}
@@ -118,7 +123,7 @@ func TestDetachedConversationDoesNotQueueOnChannel(t *testing.T) {
 		ran := false
 		core.WithDetachedConversation(detached, "silent", func(*core.Turn) {
 			ran = true
-		}, func() { t.Fatal("detached turn timed out behind channel turn") })
+		}, func(err error) { t.Fatalf("detached turn failed behind channel turn: %v", err) })
 		if !ran {
 			t.Fatal("detached turn did not run while channel turn was active")
 		}

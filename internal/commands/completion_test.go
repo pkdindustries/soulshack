@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestCompletionCommand_BasicFlow(t *testing.T) {
@@ -18,7 +18,7 @@ func TestCompletionCommand_BasicFlow(t *testing.T) {
 		WithArgs("hello", "world")
 
 	cmd := &CompletionCommand{}
-	cmd.Execute(ctx.Turn())
+	cmd.ExecuteTurn(ctx.Turn())
 
 	// Wait a bit for the async response
 	time.Sleep(50 * time.Millisecond)
@@ -41,7 +41,7 @@ func TestCompletionCommand_MultiChunkResponse(t *testing.T) {
 		WithArgs("tell", "me", "a", "story")
 
 	cmd := &CompletionCommand{}
-	cmd.Execute(ctx.Turn())
+	cmd.ExecuteTurn(ctx.Turn())
 
 	// Wait for all chunks
 	time.Sleep(50 * time.Millisecond)
@@ -69,7 +69,7 @@ func TestCompletionCommand_ErrorHandling(t *testing.T) {
 		WithArgs("hello")
 
 	cmd := &CompletionCommand{}
-	cmd.Execute(ctx.Turn())
+	cmd.ExecuteTurn(ctx.Turn())
 
 	// Wait for error to propagate
 	time.Sleep(50 * time.Millisecond)
@@ -100,7 +100,7 @@ func TestCompletionCommand_ConversationUpdated(t *testing.T) {
 	initialLen := len(conversation.Messages())
 
 	cmd := &CompletionCommand{}
-	cmd.Execute(ctx.Turn())
+	cmd.ExecuteTurn(ctx.Turn())
 
 	// Wait for completion
 	time.Sleep(50 * time.Millisecond)

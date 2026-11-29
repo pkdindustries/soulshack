@@ -6,7 +6,7 @@ import (
 
 	"github.com/alexschlessinger/pollytool/messages"
 	"pkdindustries/soulshack/internal/memory"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestStatsSeparatesProjectedInputFromRetainedHistory(t *testing.T) {
@@ -20,7 +20,7 @@ func TestStatsSeparatesProjectedInputFromRetainedHistory(t *testing.T) {
 	conversation.SetUsage(memory.ContextUsage{EstimatedTokens: 800, Budget: 1000, Compacted: true})
 
 	cmd := &StatsCommand{}
-	cmd.Execute(ctx.Turn())
+	cmd.ExecuteTurn(ctx.Turn())
 	for _, want := range []string{"total token input: 12345", "total token output: 42", "last completed input: ~800/1000 tokens (older exchanges compacted)", "stored messages: 2", "idle expiry: after 10m idle"} {
 		if !ctx.HasReply(want) {
 			t.Errorf("stats missing %q: %v", want, ctx.Replies)
@@ -28,7 +28,7 @@ func TestStatsSeparatesProjectedInputFromRetainedHistory(t *testing.T) {
 	}
 
 	conversation.Clear()
-	cmd.Execute(ctx.Turn())
+	cmd.ExecuteTurn(ctx.Turn())
 	if !strings.Contains(ctx.LastReply(), "last completed input: no completed request") {
 		t.Fatalf("clear left stale projection: %s", ctx.LastReply())
 	}
@@ -51,7 +51,7 @@ func TestStatsExcludesInternalCompactionMarkersAndNotesCompactedRestart(t *testi
 	}
 
 	// No Usage recorded yet (as right after restart).
-	(&StatsCommand{}).Execute(ctx.Turn())
+	(&StatsCommand{}).ExecuteTurn(ctx.Turn())
 	reply := ctx.LastReply()
 	for _, want := range []string{
 		"last completed input: no completed request (older exchanges compacted)",

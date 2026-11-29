@@ -13,7 +13,7 @@ import (
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/irc"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 // parentRegistry is the IRC tools plus one ordinary tool a child may keep.

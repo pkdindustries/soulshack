@@ -22,13 +22,19 @@ func Run(ctx context.Context, cfg *config.Configuration) error {
 	if cfg.Bot.Verbose {
 		level = "debug"
 	}
-	core.InitLogger(level, cfg.Bot.LogFormat)
+	initLogger(level, cfg.Bot.LogFormat)
 
 	sys, err := NewSystem(cfg)
 	if err != nil {
 		return err
 	}
-	defer sys.GetMemory().Close()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := sys.Close(shutdownCtx); err != nil {
+			slog.Error("system_close_failed", "error", err)
+		}
+	}()
 
 	// Initialize command registry
 	cmdRegistry := newCommandRegistry(sys)

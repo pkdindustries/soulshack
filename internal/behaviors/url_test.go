@@ -15,7 +15,7 @@ import (
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/irc"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestURLBehavior_Check_BasicURL(t *testing.T) {
@@ -249,7 +249,7 @@ func TestSilentURLDoesNotBlockChannelTurns(t *testing.T) {
 	ran := false
 	core.WithConversation(ctx, "chat", func(*core.Turn) {
 		ran = true
-	}, func() { t.Fatal("channel turn blocked behind silent URL observation") })
+	}, func(err error) { t.Fatalf("channel turn blocked behind silent URL observation: %v", err) })
 	if !ran {
 		t.Fatal("channel turn did not run")
 	}

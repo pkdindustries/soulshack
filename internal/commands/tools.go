@@ -1,24 +1,23 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
-	"path"
 	"strings"
 
-	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/llm"
 
 	"github.com/alexschlessinger/pollytool/tools"
 )
 
-// ToolsCommand handles the /tools command for managing tools
+// ToolsCommand handles the /tools command for managing tools.
 type ToolsCommand struct{}
 
 func (c *ToolsCommand) Name() string    { return "/tools" }
 func (c *ToolsCommand) AdminOnly() bool { return false } // We handle permissions internally
 
-func (c *ToolsCommand) Execute(turn *core.Turn) {
+func (c *ToolsCommand) Execute(turn core.ChatContextInterface) {
 	args := turn.GetArgs()
 
 	// If no arguments, list tools (equivalent to old /get tools)
@@ -55,7 +54,7 @@ func (c *ToolsCommand) Execute(turn *core.Turn) {
 	}
 }
 
-func (c *ToolsCommand) listTools(turn *core.Turn) {
+func (c *ToolsCommand) listTools(turn core.ChatContextInterface) {
 	registry := turn.GetSystem().GetToolRegistry()
 	allTools := registry.All()
 
@@ -73,7 +72,7 @@ func (c *ToolsCommand) listTools(turn *core.Turn) {
 	turn.Reply(truncateMessage(message, turn.GetConfig().Session.ChunkMax))
 }
 
-func (c *ToolsCommand) listNamespace(turn *core.Turn, namespace string) {
+func (c *ToolsCommand) listNamespace(turn core.ChatContextInterface, namespace string) {
 	if namespace == "" {
 		c.listTools(turn)
 		return
@@ -109,40 +108,19 @@ func parseToolName(name string) (namespace, bareName string) {
 	return "other", name
 }
 
-func (c *ToolsCommand) addTool(turn *core.Turn, toolPath string) {
+func (c *ToolsCommand) addTool(turn core.ChatContextInterface, toolPath string) {
 	if toolPath == "" {
 		turn.Reply("Usage: /tools add <path>")
 		return
 	}
 
-	system := turn.GetSystem()
-	registry := system.GetToolRegistry()
-	// Trial-load in a derived registry so a misfit can't close live MCP clients.
-	candidate := registry.Derive()
-	defer candidate.Close()
-	if _, err := candidate.LoadToolAuto(toolPath); err != nil {
+	result, err := turn.GetSystem().AddTool(toolPath, llm.CheckContextBudget)
+	if err != nil {
+		if errors.Is(err, core.ErrToolBudgetRejected) {
+			turn.Reply(fmt.Sprintf("Not added: %v", err))
+			return
+		}
 		turn.Reply(fmt.Sprintf("Failed: %v", err))
-		return
-	}
-
-	var result tools.LoadResult
-	failure := "Not added"
-	// Under the config lock, serialized with /set and other adds.
-	if err := system.UpdateConfig(func(live *config.Configuration) error {
-		if err := llm.CheckContextBudget(live, candidate); err != nil {
-			return err
-		}
-		// Polly can't adopt the trial's tools, so load again for real; close the
-		// trial first to free shared resources (lock files, ports).
-		failure = "Failed"
-		if err := candidate.Close(); err != nil {
-			return err
-		}
-		var err error
-		result, err = registry.LoadToolAuto(toolPath)
-		return err
-	}); err != nil {
-		turn.Reply(fmt.Sprintf("%s: %v", failure, err))
 		return
 	}
 
@@ -164,51 +142,31 @@ func formatLoadResult(result tools.LoadResult) string {
 	return fmt.Sprintf("Added: %s", formatGroupedSummary(groups, order))
 }
 
-func (c *ToolsCommand) removeTool(turn *core.Turn, pattern string) {
+func (c *ToolsCommand) removeTool(turn core.ChatContextInterface, pattern string) {
 	if pattern == "" {
 		turn.Reply("Usage: /tools remove <name or pattern>")
 		return
 	}
 
-	registry := turn.GetSystem().GetToolRegistry()
-	original := pattern
-
-	// Exact match takes precedence so non-namespaced tools (bash, view_image, etc.)
-	// can be removed by name; otherwise a bare name removes that namespace (name__*).
-	if !strings.Contains(pattern, "*") {
-		if _, exists := registry.Get(pattern); exists {
-			registry.Remove(pattern)
-			_, bareName := parseToolName(pattern)
-			turn.Reply(fmt.Sprintf("Removed: %s", bareName))
-			return
-		}
-		if strings.Contains(pattern, "__") {
+	removed, isNamespaceRemoval, namespace := turn.GetSystem().RemoveTool(pattern)
+	if len(removed) == 0 {
+		if !strings.Contains(pattern, "*") && strings.Contains(pattern, "__") {
 			turn.Reply(fmt.Sprintf("Not found: %s", pattern))
 			return
 		}
-		pattern += "__*"
-	}
-	isNamespaceRemoval := strings.HasSuffix(pattern, "__*")
-	namespace := strings.TrimSuffix(pattern, "__*")
-
-	var removed []string
-	for _, tool := range registry.All() {
-		name := tool.GetName()
-		matched, _ := path.Match(pattern, name)
-		if matched {
-			registry.Remove(name)
-			removed = append(removed, name)
-		}
+		turn.Reply(fmt.Sprintf("No tools matched: %s", pattern))
+		return
 	}
 
-	if len(removed) > 0 {
-		if isNamespaceRemoval {
-			turn.Reply(fmt.Sprintf("Removed: %s", namespace))
-		} else {
-			turn.Reply(fmt.Sprintf("Removed: %s", formatToolList(removed)))
-		}
+	if !strings.Contains(pattern, "*") && len(removed) == 1 && removed[0] == pattern {
+		_, bareName := parseToolName(pattern)
+		turn.Reply(fmt.Sprintf("Removed: %s", bareName))
+		return
+	}
+	if isNamespaceRemoval {
+		turn.Reply(fmt.Sprintf("Removed: %s", namespace))
 	} else {
-		turn.Reply(fmt.Sprintf("No tools matched: %s", original))
+		turn.Reply(fmt.Sprintf("Removed: %s", formatToolList(removed)))
 	}
 }
 

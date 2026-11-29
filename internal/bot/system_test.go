@@ -7,7 +7,7 @@ import (
 	"github.com/alexschlessinger/pollytool/subagent"
 
 	"pkdindustries/soulshack/internal/bot"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestNewSystemLoadsUnsandboxedTools(t *testing.T) {

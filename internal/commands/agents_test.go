@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 // fakeAgents avoids an import cycle with the real tracker.

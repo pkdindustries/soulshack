@@ -1,12 +1,10 @@
-package testing
+package testutil
 
 import (
 	"github.com/lrstanley/girc"
 )
 
-// NewMockIRCClient creates a minimal girc.Client for testing
-// Note: This client is not connected and cannot send real messages,
-// but it provides the structure needed for tests that call GetClient()
+// NewMockIRCClient creates a minimal disconnected girc.Client for IRC unit tests.
 func NewMockIRCClient() *girc.Client {
 	return girc.New(girc.Config{
 		Server: "mock.server",

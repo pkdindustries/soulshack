@@ -1,8 +1,11 @@
 package bot
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 
 	"github.com/alexschlessinger/pollytool/tools"
@@ -16,20 +19,71 @@ import (
 	"pkdindustries/soulshack/internal/subagents"
 )
 
+type llmHolder struct {
+	llm core.LLM
+}
+
 type SystemImpl struct {
 	Memory *memory.Memory
 	Tools  *tools.ToolRegistry
 	Config *config.Store
 	Agents core.Agents
-	llm    atomic.Value // stores core.LLM
+	llm    atomic.Pointer[llmHolder]
+
+	toolMu sync.Mutex
+
+	lifeMu    sync.Mutex
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	closing   bool
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
+
+var _ core.System = (*SystemImpl)(nil)
 
 func (s *SystemImpl) GetConfig() *config.Configuration {
 	return s.Config.Snapshot()
 }
 
+// UpdateConfig validates and publishes a config change, synchronizing dependent runtime
+// state (Memory budget/TTL and the LLM client) atomically under the config write lock.
 func (s *SystemImpl) UpdateConfig(fn func(*config.Configuration) error) error {
-	return s.Config.Update(fn)
+	return s.Config.Update(func(candidate *config.Configuration) error {
+		prev := s.Config.Snapshot()
+		if err := fn(candidate); err != nil {
+			return err
+		}
+		s.syncRuntimeLocked(prev, candidate)
+		return nil
+	})
+}
+
+func (s *SystemImpl) syncRuntimeLocked(prev, next *config.Configuration) {
+	if s.Memory != nil && next.Session != nil {
+		if prev.Session == nil || prev.Session.MaxContext != next.Session.MaxContext {
+			s.Memory.SetBudget(next.Session.MaxContext)
+		}
+		if prev.Session == nil || prev.Session.TTL != next.Session.TTL {
+			s.Memory.SetTTL(next.Session.TTL)
+		}
+	}
+	if next.API != nil && (prev.API == nil || *prev.API != *next.API) {
+		slog.Info("llm_updating")
+		s.setLLM(llm.NewPollyLLM(*next.API))
+	}
+}
+
+func (s *SystemImpl) AddTool(spec string, check func(*config.Configuration, *tools.ToolRegistry) error) (tools.LoadResult, error) {
+	if check == nil {
+		check = llm.CheckContextBudget
+	}
+	return core.AddToolWithStore(&s.toolMu, s.Tools, s.Config, spec, check)
+}
+
+func (s *SystemImpl) RemoveTool(pattern string) ([]string, bool, string) {
+	return core.RemoveToolWithStore(&s.toolMu, s.Tools, s.Config, pattern)
 }
 
 func (s *SystemImpl) GetToolRegistry() *tools.ToolRegistry {
@@ -45,26 +99,93 @@ func (s *SystemImpl) GetAgents() core.Agents {
 }
 
 func (s *SystemImpl) GetLLM() core.LLM {
-	return s.llm.Load().(core.LLM)
+	if h := s.llm.Load(); h != nil {
+		return h.llm
+	}
+	return nil
 }
 
-func (s *SystemImpl) UpdateLLM(cfg config.APIConfig) error {
-	slog.Info("llm_updating")
-	s.llm.Store(llm.NewPollyLLM(cfg))
-	return nil
+func (s *SystemImpl) setLLM(client core.LLM) {
+	s.llm.Store(&llmHolder{llm: client})
+}
+
+func (s *SystemImpl) Go(fn func(context.Context)) bool {
+	s.lifeMu.Lock()
+	if s.closing {
+		s.lifeMu.Unlock()
+		return false
+	}
+	if s.runCtx == nil {
+		s.runCtx, s.runCancel = context.WithCancel(context.Background())
+	}
+	ctx := s.runCtx
+	s.wg.Add(1)
+	s.lifeMu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		fn(ctx)
+	}()
+	return true
+}
+
+func (s *SystemImpl) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.closeOnce.Do(func() {
+		s.lifeMu.Lock()
+		s.closing = true
+		cancel := s.runCancel
+		s.lifeMu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+
+		var errs []error
+		select {
+		case <-done:
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("shutdown timed out waiting for background tasks: %w", ctx.Err()))
+		}
+
+		if s.Tools != nil {
+			if err := s.Tools.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close tools: %w", err))
+			}
+		}
+		if s.Memory != nil {
+			s.Memory.Close()
+		}
+		s.closeErr = errors.Join(errs...)
+	})
+	return s.closeErr
 }
 
 // newSandbox is a hook for tests to simulate sandbox setup failure.
 var newSandbox = sandbox.New
 
 func NewSystem(c *config.Configuration) (core.System, error) {
-	s := &SystemImpl{Config: config.NewStore(c)}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	s := &SystemImpl{
+		Config:    config.NewStore(c),
+		runCtx:    runCtx,
+		runCancel: runCancel,
+	}
 
 	// Optionally enable platform sandboxing for shell/bash/MCP tools.
 	regOpts := []tools.RegistryOption{tools.WithNativeTools()}
 	if c.Bot.Sandbox {
 		baseCfg := sandbox.DefaultConfig()
 		if _, err := newSandbox(baseCfg); err != nil {
+			runCancel()
 			return nil, fmt.Errorf("initialize sandbox: %w", err)
 		}
 		regOpts = append(regOpts, tools.WithSandboxFactory(newSandbox, baseCfg))
@@ -107,6 +228,7 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 	// Fail fast on a maxcontext that can't fit the prompt and tools.
 	if err := llm.CheckContextBudget(c, s.Tools); err != nil {
 		_ = s.Tools.Close()
+		runCancel()
 		return nil, err
 	}
 
@@ -117,12 +239,13 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 	})
 	if err != nil {
 		_ = s.Tools.Close()
+		runCancel()
 		return nil, err
 	}
 	s.Memory = mem
 
 	// Initialize LLM
-	s.UpdateLLM(*c.API)
+	s.setLLM(llm.NewPollyLLM(*c.API))
 
 	// Log startup summary
 	fields := []any{

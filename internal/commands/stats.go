@@ -13,11 +13,10 @@ import (
 // StatsCommand reports conversation statistics.
 type StatsCommand struct{}
 
-func (c *StatsCommand) Name() string            { return "/stats" }
-func (c *StatsCommand) AdminOnly() bool         { return false }
-func (c *StatsCommand) NeedsConversation() bool { return true }
+func (c *StatsCommand) Name() string    { return "/stats" }
+func (c *StatsCommand) AdminOnly() bool { return false }
 
-func (c *StatsCommand) Execute(turn *core.Turn) {
+func (c *StatsCommand) ExecuteTurn(turn *core.Turn) {
 	history := turn.Conversation.Messages()
 
 	// Calculate token breakdown

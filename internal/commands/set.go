@@ -15,7 +15,7 @@ type SetCommand struct{}
 func (c *SetCommand) Name() string    { return "/set" }
 func (c *SetCommand) AdminOnly() bool { return true }
 
-func (c *SetCommand) Execute(turn *core.Turn) {
+func (c *SetCommand) Execute(turn core.ChatContextInterface) {
 	system := turn.GetSystem()
 	keys := configKeysFor(system)
 	if len(turn.GetArgs()) < 3 {
@@ -34,18 +34,15 @@ func (c *SetCommand) Execute(turn *core.Turn) {
 		return
 	}
 
-	if err := system.UpdateConfig(func(live *config.Configuration) error {
-		// Trial on a copy so a change that breaks the context budget never lands.
-		candidate := live.Clone()
+	if err := system.UpdateConfig(func(candidate *config.Configuration) error {
 		if err := field.setter(candidate, value); err != nil {
 			return err
 		}
 		if err := llm.CheckContextBudget(candidate, system.GetToolRegistry()); err != nil {
 			return err
 		}
-		*live = *candidate
 		if field.apply != nil {
-			field.apply(live, system)
+			field.apply(candidate, system)
 		}
 		return nil
 	}); err != nil {
@@ -53,14 +50,6 @@ func (c *SetCommand) Execute(turn *core.Turn) {
 		return
 	}
 	cfg := turn.GetConfig()
-
-	// If an API key or URL was set, update the LLM client
-	if strings.Contains(param, "key") || strings.Contains(param, "url") || strings.Contains(param, "model") {
-		if err := system.UpdateLLM(*cfg.API); err != nil {
-			turn.GetLogger().Error("llm_update_failed", "error", err)
-			turn.Reply("Configuration saved, but failed to update LLM client")
-		}
-	}
 
 	turn.Reply(fmt.Sprintf("%s set to: %s", param, field.getter(cfg)))
 }

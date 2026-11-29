@@ -11,7 +11,6 @@ import (
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
-	"pkdindustries/soulshack/internal/irc"
 	"pkdindustries/soulshack/internal/memory"
 )
 
@@ -105,18 +104,17 @@ func complete(turn *core.Turn, msg string, without ...string) core.CompletionStr
 	for _, name := range without {
 		denied[name] = true
 	}
-	if turn.Silent {
-		for _, name := range irc.ChannelWriteTools() {
-			denied[name] = true
-		}
-	}
 
 	var allTools []tools.Tool
 	if registry := turn.GetSystem().GetToolRegistry(); registry != nil {
 		for _, tool := range registry.All() {
-			if !denied[tool.GetName()] {
-				allTools = append(allTools, tool)
+			if denied[tool.GetName()] {
+				continue
 			}
+			if turn.Silent && core.IsChannelWriteTool(tool) {
+				continue
+			}
+			allTools = append(allTools, tool)
 		}
 	}
 

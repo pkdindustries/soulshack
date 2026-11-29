@@ -8,7 +8,7 @@ import (
 	"github.com/alexschlessinger/pollytool/messages"
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestProviderEndpointOverridesIgnoreProviderCase(t *testing.T) {
@@ -45,7 +45,7 @@ func TestProviderEndpointOverridesIgnoreProviderCase(t *testing.T) {
 				if !Drain(Complete(turn, "hello"), func(string) {}) {
 					t.Error("completion did not answer")
 				}
-			}, func() { t.Fatal("turn did not start") })
+			}, func(err error) { t.Fatalf("turn did not start: %v", err) })
 			_, err := model.RunSubagent(context.Background(), core.SubagentSpec{
 				Task: "hello", Registry: sys.ToolRegistry, Config: sys.GetConfig(),
 			})

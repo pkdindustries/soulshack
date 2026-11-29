@@ -7,7 +7,7 @@ import (
 
 	"github.com/alexschlessinger/pollytool/tools/sandbox"
 
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestNewSystemFailsWhenSandboxUnavailable(t *testing.T) {

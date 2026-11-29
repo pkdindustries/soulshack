@@ -5,7 +5,7 @@ import (
 
 	"pkdindustries/soulshack/internal/commands"
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestStatelessCommandsBypassConversationQueueAndDoNotCreateSessions(t *testing.T) {

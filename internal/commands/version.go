@@ -12,6 +12,6 @@ type VersionCommand struct {
 func (c *VersionCommand) Name() string    { return "/version" }
 func (c *VersionCommand) AdminOnly() bool { return false }
 
-func (c *VersionCommand) Execute(turn *core.Turn) {
+func (c *VersionCommand) Execute(turn core.ChatContextInterface) {
 	turn.Reply(c.Version)
 }

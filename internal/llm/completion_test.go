@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestComplete_ContextCancellation(t *testing.T) {

@@ -16,7 +16,7 @@ type AdminCommand struct{}
 func (c *AdminCommand) Name() string    { return "/admins" }
 func (c *AdminCommand) AdminOnly() bool { return true }
 
-func (c *AdminCommand) Execute(turn *core.Turn) {
+func (c *AdminCommand) Execute(turn core.ChatContextInterface) {
 	args := turn.GetArgs()
 
 	// No args or "list" = show current admins
@@ -45,7 +45,7 @@ func (c *AdminCommand) Execute(turn *core.Turn) {
 	turn.GetLogger().Debug("admin_list_updated", "admins", cfg.Bot.Admins)
 }
 
-func (c *AdminCommand) listAdmins(turn *core.Turn) {
+func (c *AdminCommand) listAdmins(turn core.ChatContextInterface) {
 	cfg := turn.GetConfig()
 	if len(cfg.Bot.Admins) == 0 {
 		turn.Reply("No admins configured")
@@ -54,7 +54,7 @@ func (c *AdminCommand) listAdmins(turn *core.Turn) {
 	turn.Reply("Admins: " + strings.Join(cfg.Bot.Admins, ", "))
 }
 
-func (c *AdminCommand) addAdmin(turn *core.Turn, hostmask string) {
+func (c *AdminCommand) addAdmin(turn core.ChatContextInterface, hostmask string) {
 	if hostmask == "" {
 		turn.Reply("Usage: /admins add <hostmask>")
 		return
@@ -85,7 +85,7 @@ func (c *AdminCommand) addAdmin(turn *core.Turn, hostmask string) {
 	turn.Reply(fmt.Sprintf("Added admin: %s", hostmask))
 }
 
-func (c *AdminCommand) removeAdmin(turn *core.Turn, hostmask string) {
+func (c *AdminCommand) removeAdmin(turn core.ChatContextInterface, hostmask string) {
 	if hostmask == "" {
 		turn.Reply("Usage: /admins remove <hostmask>")
 		return

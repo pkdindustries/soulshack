@@ -13,7 +13,7 @@ type GetCommand struct{}
 func (c *GetCommand) Name() string    { return "/get" }
 func (c *GetCommand) AdminOnly() bool { return false }
 
-func (c *GetCommand) Execute(turn *core.Turn) {
+func (c *GetCommand) Execute(turn core.ChatContextInterface) {
 	sys := turn.GetSystem()
 	keys := configKeysFor(sys)
 	if len(turn.GetArgs()) < 2 {

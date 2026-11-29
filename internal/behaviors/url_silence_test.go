@@ -11,7 +11,7 @@ import (
 	"github.com/lrstanley/girc"
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/llm"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestURLObservationContextWarningsRespectSilence(t *testing.T) {

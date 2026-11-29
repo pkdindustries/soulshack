@@ -12,7 +12,7 @@ import (
 	"github.com/alexschlessinger/pollytool/tools"
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 type completionFunc func(context.Context, *polly.CompletionRequest) messages.ChatMessage

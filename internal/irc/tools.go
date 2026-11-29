@@ -99,10 +99,27 @@ func ChannelWriteTools() []string {
 	return names
 }
 
+// channelWriteTool tags channel-acting IRC tools via core.ChannelWriteTool so
+// downstream packages (such as internal/llm) can filter them without importing internal/irc.
+type channelWriteTool struct {
+	tools.Tool
+}
+
+func (channelWriteTool) WritesChannel() bool { return true }
+
+var _ core.ChannelWriteTool = channelWriteTool{}
+
 // RegisterIRCTools registers IRC tool factories with polly's registry (opt-in via --tool).
 func RegisterIRCTools(registry *tools.ToolRegistry) {
 	for name, tool := range ircTools {
-		registry.RegisterNative(name, tool.new)
+		factory := tool.new
+		if tool.acts {
+			base := factory
+			factory = func() tools.Tool {
+				return channelWriteTool{Tool: base()}
+			}
+		}
+		registry.RegisterNative(name, factory)
 	}
 }
 

@@ -19,29 +19,27 @@ type ChunkWriter interface {
 	Flush()
 }
 
-// ChatContextInterface provides all context needed for handling IRC messages
-type ChatContextInterface interface {
-	context.Context
-
-	// Event methods
+// EventContext provides metadata about the incoming IRC event and conversation key.
+type EventContext interface {
 	IsAddressed() bool
 	IsAdmin() bool
 	IsPrivate() bool
 	GetCommand() string
 	GetSource() string
 	GetArgs() []string
+	GetConversationKey() string
+}
 
-	// Responder methods
+// MessageSender sends replies and actions back to IRC.
+type MessageSender interface {
 	Reply(string)
 	ReplyAction(string)
 	SendAction(target, message string)
 	NewChunkWriter(output chan<- string) ChunkWriter
+}
 
-	// Background returns a copy that outlives the event, with only the deadline changed.
-	// Caller owns the cancel func.
-	Background(timeout time.Duration) (ChatContextInterface, context.CancelFunc)
-
-	// Controller methods
+// ChannelModerator performs IRC channel and session control operations.
+type ChannelModerator interface {
 	Join(string) bool
 	JoinWithKey(channel, key string) bool
 	Nick(string) bool
@@ -52,20 +50,49 @@ type ChatContextInterface interface {
 	Unban(channel, target string) bool
 	Invite(channel, nick string) bool
 	Topic(channel, topic string) bool
-	Oper(string, string) bool
+}
 
-	// State methods
+// ChannelQuerier inspects cached IRC user, channel, and server state.
+type ChannelQuerier interface {
 	GetUser(nick string) *UserInfo
 	GetChannel(name string) *ChannelInfo
 	GetChannelUsers(channel string) []ChannelUser
 	GetBotNick() string
 	GetServerOption(key string) (string, bool)
-	GetConversationKey() string
+}
 
-	// Runtime methods
+// ConfigProvider returns a snapshot of the live bot configuration.
+type ConfigProvider interface {
 	GetConfig() *config.Configuration
+}
+
+// RuntimeContext provides access to runtime configuration, system services, and logging.
+type RuntimeContext interface {
+	ConfigProvider
 	GetSystem() System
 	GetLogger() *slog.Logger
+}
+
+// ChatContextInterface provides all context needed for handling IRC events.
+// Callers should depend on the narrowest role interface they require where practical.
+type ChatContextInterface interface {
+	context.Context
+	EventContext
+	MessageSender
+	ChannelModerator
+	ChannelQuerier
+	RuntimeContext
+
+	// Background returns a copy that outlives the event, with only the deadline changed.
+	// Caller owns the cancel func.
+	Background(timeout time.Duration) (ChatContextInterface, context.CancelFunc)
+
+	// WithoutAdmin returns a copy with administrative privileges stripped (IsAdmin() == false).
+	WithoutAdmin() ChatContextInterface
+
+	// UnprivilegedBackground returns a background copy that outlives the event with
+	// administrative privileges stripped (IsAdmin() == false). Caller owns the cancel func.
+	UnprivilegedBackground(timeout time.Duration) (ChatContextInterface, context.CancelFunc)
 }
 
 // chatKey: a chat context answers it itself; WithChat is for bare contexts.
@@ -92,7 +119,7 @@ type CompletionStream struct {
 	Done   <-chan error
 }
 
-// LLM defines the interface for the language model client
+// LLM defines the interface for the language model client.
 type LLM interface {
 	ChatCompletionStream(*Turn, *llm.CompletionRequest) CompletionStream
 	// RunSubagent runs a child agent to completion. It blocks.
@@ -135,15 +162,30 @@ type Agents interface {
 	List() []AgentInfo
 }
 
+// System holds the bot's singleton runtime services and coordinates mutations and shutdown.
 type System interface {
 	GetToolRegistry() *tools.ToolRegistry
 	GetMemory() *memory.Memory
 	GetLLM() LLM
 	// GetAgents returns nil when subagents are disabled.
 	GetAgents() Agents
-	UpdateLLM(config.APIConfig) error
 	// GetConfig returns a snapshot.
 	GetConfig() *config.Configuration
-	// UpdateConfig applies and publishes a change if fn succeeds.
+	// UpdateConfig applies fn to a candidate copy, syncs dependent runtime state
+	// (Memory budget/TTL, LLM client) atomically under the config lock, and publishes
+	// the change if fn succeeds.
 	UpdateConfig(func(*config.Configuration) error) error
+	// AddTool trial-loads spec, checks budget via check (if non-nil), loads spec into the
+	// live registry, and records spec in Bot.Tools without holding the config write lock
+	// across tool I/O.
+	AddTool(spec string, check func(*config.Configuration, *tools.ToolRegistry) error) (tools.LoadResult, error)
+	// RemoveTool removes tools matching pattern (exact name, namespace, or glob) from the
+	// live registry and prunes matching specs from Bot.Tools.
+	RemoveTool(pattern string) (removed []string, isNamespace bool, namespace string)
+	// Go starts fn in a tracked background goroutine bound to the system's run context.
+	// It returns false without starting fn if Close has begun.
+	Go(fn func(context.Context)) bool
+	// Close stops accepting new background work, cancels the system run context, waits for
+	// tracked goroutines to finish (bounded by ctx), and closes ToolRegistry and Memory.
+	Close(ctx context.Context) error
 }

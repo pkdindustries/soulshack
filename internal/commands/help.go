@@ -19,7 +19,7 @@ func NewHelpCommand(registry *Registry) *HelpCommand {
 func (c *HelpCommand) Name() string    { return "/help" }
 func (c *HelpCommand) AdminOnly() bool { return false }
 
-func (c *HelpCommand) Execute(turn *core.Turn) {
+func (c *HelpCommand) Execute(turn core.ChatContextInterface) {
 	cmds := c.registry.All()
 	var names []string
 	isAdmin := turn.IsAdmin()

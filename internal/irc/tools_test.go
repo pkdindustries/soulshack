@@ -7,7 +7,7 @@ import (
 
 	"github.com/alexschlessinger/pollytool/tools"
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestRegisterIRCToolsAreOptIn(t *testing.T) {
@@ -28,6 +28,12 @@ func TestRegisterIRCToolsAreOptIn(t *testing.T) {
 		if _, ok := registry.Get(name); !ok {
 			t.Errorf("registry does not offer %s after opt-in load", name)
 		}
+	}
+
+	gotWrites := core.ChannelWriteTools(registry)
+	wantWrites := ChannelWriteTools()
+	if strings.Join(gotWrites, ",") != strings.Join(wantWrites, ",") {
+		t.Fatalf("core.ChannelWriteTools = %v, want %v", gotWrites, wantWrites)
 	}
 }
 

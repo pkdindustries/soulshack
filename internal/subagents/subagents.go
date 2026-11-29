@@ -183,9 +183,9 @@ func deliver(chat core.ChatContextInterface, spec core.SubagentSpec, text string
 			chat.GetLogger().Warn("agent_relay_incomplete", "agent", label)
 			replyVerbatim(turn, turn.Reply, label, text)
 		}
-	}, func() {
-		// Conversation stayed busy past the budget.
-		chat.GetLogger().Warn("agent_delivery_queued_out", "agent", label)
+	}, func(err error) {
+		// Conversation stayed busy, full, or unavailable past the budget.
+		chat.GetLogger().Warn("agent_delivery_queued_out", "agent", label, "error", err)
 		replyVerbatim(chat, chat.Reply, label, text)
 	})
 }

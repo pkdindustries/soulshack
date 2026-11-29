@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestHelpCommand_ListsAllForAdmin(t *testing.T) {
@@ -83,4 +83,4 @@ type testCommand struct {
 
 func (c *testCommand) Name() string            { return c.name }
 func (c *testCommand) AdminOnly() bool         { return c.adminOnly }
-func (c *testCommand) Execute(turn *core.Turn) {}
+func (c *testCommand) Execute(ctx core.ChatContextInterface) {}

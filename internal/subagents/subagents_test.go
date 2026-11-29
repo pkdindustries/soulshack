@@ -12,7 +12,7 @@ import (
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func launch(t *testing.T, tracker *Tracker, ctx core.ChatContextInterface, req subagent.Request) subagent.Result {

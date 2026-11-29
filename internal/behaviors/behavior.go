@@ -1,12 +1,16 @@
 package behaviors
 
 import (
+	"context"
+	"errors"
+
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/commands"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/irc"
 	"pkdindustries/soulshack/internal/llm"
+	"pkdindustries/soulshack/internal/memory"
 )
 
 // Behavior defines the interface for event-based behaviors
@@ -74,12 +78,21 @@ func observe(turn *core.Turn, prompt string, silent bool) {
 // dispatch runs stateless commands immediately and queues conversation turns.
 func dispatch(ctx irc.ChatContextInterface, operation string, registry *commands.Registry) {
 	if !registry.NeedsConversation(ctx.GetCommand()) {
-		registry.Dispatch(&core.Turn{ChatContextInterface: ctx})
+		registry.DispatchStateless(ctx)
 		return
 	}
-	core.WithConversation(ctx, operation, func(turn *core.Turn) {
-		registry.Dispatch(turn)
-	}, func() {
-		ctx.Reply("Request timed out waiting for previous operation to complete")
+	_ = core.WithConversation(ctx, operation, func(turn *core.Turn) {
+		registry.DispatchTurn(turn)
+	}, func(err error) {
+		switch {
+		case errors.Is(err, memory.ErrConversationBusy):
+			ctx.Reply("Too many requests queued for this conversation; please try again shortly.")
+		case errors.Is(err, context.DeadlineExceeded):
+			ctx.Reply("Request timed out waiting for previous operation to complete")
+		case errors.Is(err, context.Canceled):
+			// Shutdown or caller cancellation: stay silent.
+		default:
+			ctx.Reply("Failed to open conversation storage.")
+		}
 	})
 }

@@ -29,6 +29,8 @@ type ChatContext struct {
 	fatalCh         chan<- error
 	// parent is the bot's context; background work derives from it.
 	parent context.Context
+	// unprivileged strips admin privileges from passive/background derived contexts.
+	unprivileged bool
 }
 
 var _ ChatContextInterface = (*ChatContext)(nil)
@@ -104,6 +106,18 @@ func (c ChatContext) Background(timeout time.Duration) (ChatContextInterface, co
 	return &c, cancel
 }
 
+// WithoutAdmin returns a copy with administrative privileges stripped.
+func (c ChatContext) WithoutAdmin() ChatContextInterface {
+	c.unprivileged = true
+	return &c
+}
+
+// UnprivilegedBackground returns a background copy with administrative privileges stripped.
+func (c ChatContext) UnprivilegedBackground(timeout time.Duration) (ChatContextInterface, context.CancelFunc) {
+	c.unprivileged = true
+	return c.Background(timeout)
+}
+
 // Value resolves core.ChatKey to this context, so IRC tools find it without
 // injection.
 func (c *ChatContext) Value(key any) any {
@@ -123,11 +137,6 @@ func (c ChatContext) GetConfig() *config.Configuration {
 
 func (c ChatContext) GetLogger() *slog.Logger {
 	return c.logger
-}
-
-func (c ChatContext) Oper(channel, nick string) bool {
-	c.client.Cmd.Oper(channel, nick)
-	return true
 }
 
 func (c ChatContext) Kick(channel, nick, reason string) bool {
@@ -184,6 +193,9 @@ func (c ChatContext) GetSource() string {
 }
 
 func (c ChatContext) IsAdmin() bool {
+	if c.unprivileged {
+		return false
+	}
 	hostmask := c.event.Source.String()
 	c.logger.Debug("admin_check", "hostmask", hostmask)
 	admins := c.GetConfig().Bot.Admins

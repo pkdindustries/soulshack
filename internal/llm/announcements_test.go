@@ -6,7 +6,7 @@ import (
 
 	"github.com/alexschlessinger/pollytool/messages"
 	"pkdindustries/soulshack/internal/memory"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestSilentTurnSuppressesCompletionAnnouncements(t *testing.T) {

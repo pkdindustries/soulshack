@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 // mockCommand is a simple test command
@@ -17,7 +17,7 @@ type mockCommand struct {
 
 func (c *mockCommand) Name() string    { return c.name }
 func (c *mockCommand) AdminOnly() bool { return c.adminOnly }
-func (c *mockCommand) Execute(turn *core.Turn) {
+func (c *mockCommand) Execute(ctx core.ChatContextInterface) {
 	c.executed = true
 }
 
@@ -165,5 +165,29 @@ func TestRegistry_GetCommand(t *testing.T) {
 	_, ok = registry.Get("/nonexistent")
 	if ok {
 		t.Error("expected NOT to find /nonexistent command")
+	}
+}
+
+func TestRegistry_DispatchStatelessDoesNotNeedTurn(t *testing.T) {
+	registry := NewRegistry()
+	stateless := &mockCommand{name: "/ping", adminOnly: false}
+	registry.Register(stateless)
+	registry.Register(&ClearCommand{})
+
+	if registry.NeedsConversation("/ping") {
+		t.Fatal("stateless command reported NeedsConversation=true")
+	}
+	if !registry.NeedsConversation("/clear") {
+		t.Fatal("conversation command reported NeedsConversation=false")
+	}
+
+	ctx := mocktest.NewMockContext().WithArgs("/ping")
+	if !registry.DispatchStateless(ctx) || !stateless.executed {
+		t.Fatal("DispatchStateless failed to run stateless command")
+	}
+	// DispatchStateless must refuse conversation-only commands.
+	convCtx := mocktest.NewMockContext().WithAdmin(true).WithArgs("/clear")
+	if registry.DispatchStateless(convCtx) {
+		t.Fatal("DispatchStateless unexpectedly dispatched a ConversationCommand")
 	}
 }

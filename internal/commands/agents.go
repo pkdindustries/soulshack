@@ -13,7 +13,7 @@ type AgentsCommand struct{}
 func (c *AgentsCommand) Name() string    { return "/agents" }
 func (c *AgentsCommand) AdminOnly() bool { return false }
 
-func (c *AgentsCommand) Execute(turn *core.Turn) {
+func (c *AgentsCommand) Execute(turn core.ChatContextInterface) {
 	agents := turn.GetSystem().GetAgents()
 	if agents == nil {
 		turn.Reply("Agents are not enabled.")

@@ -12,7 +12,6 @@ import (
 	"github.com/alexschlessinger/pollytool/tools"
 
 	"pkdindustries/soulshack/internal/core"
-	"pkdindustries/soulshack/internal/irc"
 )
 
 // childMaxIterations is below turnMaxIterations: a child past it is looping.
@@ -85,7 +84,7 @@ func childModel(spec core.SubagentSpec) string {
 func childRegistry(parent *tools.ToolRegistry, allow []string) (*tools.ToolRegistry, func(), error) {
 	inherited := subagent.ChildRegistry(parent, allow)
 	// Children may read the channel, never write to it.
-	child := inherited.Derive(tools.DenyTools(irc.ChannelWriteTools()...))
+	child := inherited.Derive(tools.DenyTools(core.ChannelWriteTools(inherited)...))
 	release := func() {
 		child.Close()
 		inherited.Close()

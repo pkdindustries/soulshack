@@ -7,7 +7,7 @@ import (
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/core"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestJoinBehavior_SkipsGreetingWhenResumingHistory(t *testing.T) {

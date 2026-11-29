@@ -10,9 +10,10 @@ import (
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/commands"
+	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/irc"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestIsAdminUsesMasksAddedAtRuntime(t *testing.T) {
@@ -229,5 +230,50 @@ func TestChatContextFoldsConversationKeys(t *testing.T) {
 	})
 	if nick1.GetConversationKey() != nick2.GetConversationKey() {
 		t.Fatalf("PM nick keys differ: %q vs %q", nick1.GetConversationKey(), nick2.GetConversationKey())
+	}
+}
+
+func TestWithoutAdminAndUnprivilegedBackgroundStripAdmin(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.Admins = []string{"alice!user@host"}
+	})
+	event := &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice", Ident: "user", Host: "host"},
+		Params:  []string{"#test", "hello"},
+	}
+	chat, cancel := irc.NewChatContext(context.Background(), sys, mocktest.NewMockIRCClient(), event, nil)
+	defer cancel()
+
+	if !chat.IsAdmin() {
+		t.Fatal("expected original context to be admin")
+	}
+
+	unpriv := chat.WithoutAdmin()
+	if !chat.IsAdmin() {
+		t.Fatal("WithoutAdmin mutated original context")
+	}
+	if unpriv.IsAdmin() {
+		t.Fatal("WithoutAdmin retained admin privileges")
+	}
+	if resolved, err := irc.GetIRCContext(unpriv); err != nil || resolved != unpriv || resolved.IsAdmin() {
+		t.Fatalf("ChatFromContext on WithoutAdmin returned wrong context: resolved=%v err=%v", resolved, err)
+	}
+
+	bg, release := chat.UnprivilegedBackground(time.Minute)
+	defer release()
+	if bg.IsAdmin() {
+		t.Fatal("UnprivilegedBackground retained admin privileges")
+	}
+	if resolved, err := irc.GetIRCContext(bg); err != nil || resolved != bg || resolved.IsAdmin() {
+		t.Fatalf("ChatFromContext on UnprivilegedBackground returned wrong context: resolved=%v err=%v", resolved, err)
+	}
+
+	// Background derived from an already-unprivileged context stays unprivileged.
+	bg2, release2 := unpriv.Background(time.Minute)
+	defer release2()
+	if bg2.IsAdmin() {
+		t.Fatal("Background derived from WithoutAdmin regained admin privileges")
 	}
 }

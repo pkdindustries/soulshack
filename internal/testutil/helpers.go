@@ -1,4 +1,4 @@
-package testing
+package testutil
 
 import (
 	"time"
@@ -6,7 +6,7 @@ import (
 	"pkdindustries/soulshack/internal/config"
 )
 
-// DefaultTestConfig returns a minimal configuration for testing
+// DefaultTestConfig returns a minimal valid configuration for testing.
 func DefaultTestConfig() *config.Configuration {
 	return &config.Configuration{
 		Server: &config.ServerConfig{

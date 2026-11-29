@@ -3,7 +3,7 @@ package bot
 import (
 	"testing"
 
-	mocktest "pkdindustries/soulshack/internal/testing"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestCommandRegistryRegistersAgentsOnlyWhenEnabled(t *testing.T) {
