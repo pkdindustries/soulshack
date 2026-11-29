@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 
-import sys
 import json
-import os
-import shutil
 import subprocess
-import pwd
-import time
+import sys
+
+COMMAND_TIMEOUT = 10
+SUPPORTED_RESOURCES = (
+    "cpu",
+    "memory",
+    "disk",
+    "processes",
+    "docker",
+    "all",
+    "loadavg",
+    "uptime",
+)
+
 
 def print_schema():
     schema = {
@@ -17,89 +26,104 @@ def print_schema():
             "resource": {
                 "type": "string",
                 "description": "The type of system resource to monitor (e.g., 'cpu', 'memory', 'disk', 'processes', 'docker', 'all', 'loadavg')",
-                "enum": ["cpu", "memory", "disk", "processes", "docker", "all", "loadavg", "uptime"]
+                "enum": list(SUPPORTED_RESOURCES),
             }
         },
         "required": ["resource"],
-        "additionalProperties": False
+        "additionalProperties": False,
     }
     print(json.dumps(schema, indent=2))
 
+
+def run_command(args, empty_msg, label):
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=COMMAND_TIMEOUT,
+        )
+        if result.stdout:
+            return result.stdout.strip()
+        return empty_msg
+    except FileNotFoundError:
+        print(f"Error: '{args[0]}' command is not installed or not in PATH.", file=sys.stderr)
+        sys.exit(1)
+    except PermissionError:
+        print(f"Error: Permission denied running '{label}' command.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired:
+        print(f"Error: '{label}' command timed out after {COMMAND_TIMEOUT}s.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.CalledProcessError:
+        print(f"Error: Failed to run '{label}' command.", file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(f"Error: Unable to run '{label}' command ({exc.strerror or type(exc).__name__}).", file=sys.stderr)
+        sys.exit(1)
+
+
 def execute(resource_json):
     try:
-        # Parse the JSON input to extract the resource type
         data = json.loads(resource_json)
-        resource_type = data.get("resource")
-        if not resource_type:
-            print("Error: 'resource' is required in the input JSON.", file=sys.stderr)
-            sys.exit(1)
-        
-        if resource_type == "memory" or resource_type == "all":
-            # Get memory information using free command
-            try:
-                result = subprocess.run(["free", "-m"], capture_output=True, text=True, check=True)
-                if result.stdout:
-                    print(result.stdout.strip())
-                else:
-                    print("No memory information found.")
-            except subprocess.CalledProcessError:
-                print("Error: Failed to run 'free' command.", file=sys.stderr)
-                sys.exit(1)
-        if resource_type == "disk" or resource_type == "all":
-            # Get disk space information using df command
-            try:
-                result = subprocess.run(["df", "-h"], capture_output=True, text=True, check=True)
-                if result.stdout:
-                    print(result.stdout.strip())
-                else:
-                    print("No disk information found.")
-            except subprocess.CalledProcessError:
-                print("Error: Failed to run 'df' command.", file=sys.stderr)
-                sys.exit(1)
-        if resource_type == "processes" or resource_type == "all":
-            # Get process information using ps command, including system and user time
-            try:
-                result = subprocess.run(["ps", "-eo", "pid,ppid,user,args,%mem,%cpu"], capture_output=True, text=True, check=True)
-                if result.stdout:
-                    print(result.stdout.strip())
-                else:
-                    print("No processes found.")
-            except subprocess.CalledProcessError:
-                print("Error: Failed to run 'ps' command.", file=sys.stderr)
-                sys.exit(1)
-        if resource_type == "docker" or resource_type == "all":
-            # Get Docker container information using the docker command line
-            try:
-                result = subprocess.run(["docker", "ps"], capture_output=True, text=True, check=True)
-                if result.stdout:
-                    print(result.stdout.strip())
-                else:
-                    print("No running Docker containers found.")
-            except FileNotFoundError:
-                print("Error: Docker is not installed or not in PATH.", file=sys.stderr)
-                sys.exit(1)
-            except subprocess.CalledProcessError:
-                print("Error: Failed to run Docker command.", file=sys.stderr)
-                sys.exit(1)
-        if resource_type == "loadavg" or resource_type == "uptime" or resource_type == "cpu" or resource_type == "all":
-            # Get load average and system uptime using uptime command
-            try:
-                uptime_result = subprocess.run(["uptime"], capture_output=True, text=True, check=True)
-                if uptime_result.stdout:
-                    uptime_info = uptime_result.stdout.strip()
-                    print(f"Uptime and Load Average: {uptime_info}")
-            except FileNotFoundError:
-                print("Error: 'uptime' command is not found.", file=sys.stderr)
-                sys.exit(1)
-            except subprocess.CalledProcessError:
-                print("Error: Failed to run 'uptime' command.", file=sys.stderr)
-                sys.exit(1)
-        if resource_type not in ["cpu", "memory", "disk", "processes", "docker", "all", "loadavg", "uptime"]:
-            print(f"Error: Unknown resource type '{resource_type}'. Supported types are {resource_type}.", file=sys.stderr)
-            sys.exit(1)
     except json.JSONDecodeError:
         print("Error: Invalid JSON input.", file=sys.stderr)
         sys.exit(1)
+
+    if not isinstance(data, dict):
+        print("Error: Input JSON must be an object.", file=sys.stderr)
+        sys.exit(1)
+
+    resource_type = data.get("resource")
+    if not isinstance(resource_type, str) or not resource_type:
+        print("Error: 'resource' is required in the input JSON.", file=sys.stderr)
+        sys.exit(1)
+
+    if resource_type not in SUPPORTED_RESOURCES:
+        supported = ", ".join(SUPPORTED_RESOURCES)
+        print(
+            f"Error: Unknown resource type '{resource_type}'. Supported types are: {supported}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if resource_type in ("memory", "all"):
+        print(run_command(["free", "-m"], "No memory information found.", "free"))
+
+    if resource_type in ("disk", "all"):
+        print(run_command(["df", "-h"], "No disk information found.", "df"))
+
+    if resource_type in ("processes", "all"):
+        # Use comm (process name) rather than args to avoid leaking CLI secrets/tokens.
+        print(
+            run_command(
+                ["ps", "-eo", "pid,ppid,user,comm,%mem,%cpu"],
+                "No processes found.",
+                "ps",
+            )
+        )
+
+    if resource_type in ("docker", "all"):
+        # Omit COMMAND column so container entrypoint arguments cannot leak secrets.
+        print(
+            run_command(
+                [
+                    "docker",
+                    "ps",
+                    "--format",
+                    "table {{.ID}}\t{{.Image}}\t{{.Status}}\t{{.Names}}",
+                ],
+                "No running Docker containers found.",
+                "docker",
+            )
+        )
+
+    if resource_type in ("loadavg", "uptime", "cpu", "all"):
+        uptime_info = run_command(["uptime"], "", "uptime")
+        if uptime_info:
+            print(f"Uptime and Load Average: {uptime_info}")
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
