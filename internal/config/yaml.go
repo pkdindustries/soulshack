@@ -203,10 +203,6 @@ func (y *yamlValues) parseRootMapping(root *yaml.Node) error {
 		}
 		localSeen[key] = kNode.Line
 
-		if isYAMLNull(vNode) {
-			continue
-		}
-
 		// Handle nested sections (server and model may also be flat scalars).
 		if vNode.Kind == yaml.MappingNode {
 			switch key {
@@ -238,9 +234,12 @@ func (y *yamlValues) parseRootMapping(root *yaml.Node) error {
 			}
 		}
 
-		// Reject non-mapping values for section-only keys with a clear error.
+		// Handle null or non-mapping values for section-only keys.
 		switch key {
 		case "bot", "session", "api":
+			if isYAMLNull(vNode) {
+				continue
+			}
 			return fmt.Errorf("line %d: %q must be a mapping", vNode.Line, key)
 		}
 
@@ -264,9 +263,6 @@ func (y *yamlValues) parseSection(section string, m *yaml.Node, apply func(key s
 		}
 		localSeen[key] = kNode.Line
 
-		if isYAMLNull(vNode) {
-			continue
-		}
 		if err := apply(key, vNode); err != nil {
 			return err
 		}
@@ -519,6 +515,9 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 }
 
 func (y *yamlValues) setString(canonical string, dst **string, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
 	if err := y.markSeen(canonical, v.Line); err != nil {
 		return err
 	}
@@ -534,6 +533,9 @@ func (y *yamlValues) setString(canonical string, dst **string, v *yaml.Node) err
 }
 
 func (y *yamlValues) setBool(canonical string, dst **bool, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
 	if err := y.markSeen(canonical, v.Line); err != nil {
 		return err
 	}
@@ -549,6 +551,9 @@ func (y *yamlValues) setBool(canonical string, dst **bool, v *yaml.Node) error {
 }
 
 func (y *yamlValues) setInt(canonical string, dst **int, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
 	if err := y.markSeen(canonical, v.Line); err != nil {
 		return err
 	}
@@ -564,6 +569,9 @@ func (y *yamlValues) setInt(canonical string, dst **int, v *yaml.Node) error {
 }
 
 func (y *yamlValues) setFloat(canonical string, dst **float64, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
 	if err := y.markSeen(canonical, v.Line); err != nil {
 		return err
 	}
@@ -579,6 +587,9 @@ func (y *yamlValues) setFloat(canonical string, dst **float64, v *yaml.Node) err
 }
 
 func (y *yamlValues) setDuration(canonical string, dst **time.Duration, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
 	if err := y.markSeen(canonical, v.Line); err != nil {
 		return err
 	}
@@ -602,6 +613,9 @@ func (y *yamlValues) setDuration(canonical string, dst **time.Duration, v *yaml.
 }
 
 func (y *yamlValues) setStringSlice(canonical string, dst *[]string, set *bool, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
 	if err := y.markSeen(canonical, v.Line); err != nil {
 		return err
 	}

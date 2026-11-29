@@ -245,6 +245,9 @@ channelkey: null
 openaikey: ~
 sandbox: null
 sessionduration:
+bot:
+session: null
+api: ~
 server:
   saslpass:
 `)
@@ -300,8 +303,11 @@ func TestYAMLStrictErrors(t *testing.T) {
 		{"non-mapping root", "- a\n- b\n", "must be a mapping"},
 		{"multiple documents", "nick: a\n---\nnick: b\n", "multiple YAML documents"},
 		{"unknown flat key", "nick: bot\nunknown_key: 123\n", "unknown configuration key"},
+		{"unknown flat null key", "nick: bot\nbogus_key:\n", "unknown configuration key"},
 		{"unknown nested server key", "server:\n  bogus: true\n", "unknown key"},
+		{"unknown nested server null key", "server:\n  typo_port:\n", "unknown key"},
 		{"unknown nested bot key", "bot:\n  bogus: true\n", "unknown key"},
+		{"unknown nested bot null key", "bot:\n  typo_flag: null\n", "unknown key"},
 		{"unknown nested model key", "model:\n  bogus: true\n", "unknown key"},
 		{"unknown nested session key", "session:\n  bogus: true\n", "unknown key"},
 		{"unknown nested api key", "api:\n  bogus: true\n", "unknown key"},
