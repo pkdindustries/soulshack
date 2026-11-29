@@ -18,6 +18,14 @@ func testConfig() *config.Configuration {
 	}
 }
 
+func TestNewStoreNilInitializesSections(t *testing.T) {
+	store := config.NewStore(nil)
+	snap := store.Snapshot()
+	if snap == nil || snap.Server == nil || snap.Bot == nil || snap.Model == nil || snap.Session == nil || snap.API == nil {
+		t.Fatalf("NewStore(nil) left nil sub-config pointers: %+v", snap)
+	}
+}
+
 func TestSnapshotIsIndependent(t *testing.T) {
 	store := config.NewStore(testConfig())
 

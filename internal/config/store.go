@@ -15,7 +15,13 @@ type Store struct {
 // NewStore returns a Store holding cfg.
 func NewStore(cfg *Configuration) *Store {
 	if cfg == nil {
-		cfg = &Configuration{}
+		cfg = &Configuration{
+			Server:  &ServerConfig{},
+			Bot:     &BotConfig{},
+			Model:   &ModelConfig{},
+			Session: &SessionConfig{},
+			API:     &APIConfig{},
+		}
 	}
 	s := &Store{}
 	s.cfg.Store(cfg.Clone())

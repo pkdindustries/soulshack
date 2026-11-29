@@ -52,7 +52,7 @@ temperature: 1.0                # 0.0-2.0, higher = more creative
 # apitimeout: 5m                # API request timeout
 
 # Thinking/reasoning mode for models that support it (Claude, o1, DeepSeek, etc.)
-# thinkingeffort: off           # off, low, medium, high (default: off)
+# thinkingeffort: off           # off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget (default: off)
 
 # ============================================================================
 # BOT BEHAVIOR
@@ -92,6 +92,7 @@ maxcontext: 100000              # Max tokens per request (default: 0, unlimited)
 # Shell scripts: provide direct path to executable
 # MCP servers: provide path to JSON config file
 # Native tools: use irc__ prefix (e.g., irc__op)
+# sandbox: true                    # Run shell/bash/MCP tools inside platform sandbox (default: true)
 tool:
   - examples/tools/datetime.sh     # Shell script for date/time queries
 

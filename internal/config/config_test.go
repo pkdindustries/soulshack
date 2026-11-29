@@ -2,8 +2,11 @@ package config_test
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,21 +15,37 @@ import (
 	"pkdindustries/soulshack/internal/config"
 )
 
-func parseConfig(t *testing.T, args ...string) *config.Configuration {
-	t.Helper()
+func parseConfigErr(args ...string) (*config.Configuration, error) {
 	var got *config.Configuration
 	cmd := &cli.Command{
 		Name:  "soulshack",
 		Flags: config.GetFlags(),
 		Action: func(_ context.Context, c *cli.Command) error {
-			got = config.NewConfiguration(c)
-			return nil
+			var err error
+			got, err = config.NewConfiguration(c)
+			return err
 		},
 	}
-	if err := cmd.Run(context.Background(), append([]string{"soulshack"}, args...)); err != nil {
+	err := cmd.Run(context.Background(), append([]string{"soulshack"}, args...))
+	return got, err
+}
+
+func parseConfig(t *testing.T, args ...string) *config.Configuration {
+	t.Helper()
+	got, err := parseConfigErr(args...)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return got
+}
+
+func writeYAML(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestSessionDurationDefaultsWithSessionDB(t *testing.T) {
@@ -58,13 +77,393 @@ func TestSessionDurationDefaultsWithSessionDB(t *testing.T) {
 
 	// Explicit YAML value also overrides the persisted default.
 	t.Setenv("SOULSHACK_SESSIONDURATION", "")
-	yamlPath := filepath.Join(t.TempDir(), "config.yml")
-	if err := os.WriteFile(yamlPath, []byte("sessiondb: "+dbPath+"\nsessionduration: 30m\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	yamlPath := writeYAML(t, "sessiondb: "+dbPath+"\nsessionduration: 30m\n")
 	t.Setenv("SOULSHACK_CONFIG", yamlPath)
 	explicitYAML := parseConfig(t)
 	if explicitYAML.Session.TTL != 30*time.Minute {
 		t.Fatalf("persisted explicit YAML TTL = %s, want 30m", explicitYAML.Session.TTL)
 	}
+}
+
+func TestSandboxDefaultsTrueAndCanBeOverridden(t *testing.T) {
+	// Default is true (secure by default).
+	cfg := parseConfig(t)
+	if !cfg.Bot.Sandbox {
+		t.Fatal("default Sandbox = false, want true")
+	}
+
+	// Empty env var must not flip sandbox to false.
+	t.Setenv("SOULSHACK_SANDBOX", "")
+	cfg = parseConfig(t)
+	if !cfg.Bot.Sandbox {
+		t.Fatal("empty SOULSHACK_SANDBOX flipped Sandbox to false")
+	}
+
+	// YAML can disable sandbox.
+	yamlPath := writeYAML(t, "sandbox: false\n")
+	cfg = parseConfig(t, "--config", yamlPath)
+	if cfg.Bot.Sandbox {
+		t.Fatal("YAML sandbox: false did not disable sandbox")
+	}
+
+	// Env overrides YAML.
+	t.Setenv("SOULSHACK_SANDBOX", "true")
+	cfg = parseConfig(t, "--config", yamlPath)
+	if !cfg.Bot.Sandbox {
+		t.Fatal("env SOULSHACK_SANDBOX=true did not override YAML sandbox: false")
+	}
+
+	// CLI overrides env.
+	cfg = parseConfig(t, "--config", yamlPath, "--sandbox=false")
+	if cfg.Bot.Sandbox {
+		t.Fatal("CLI --sandbox=false did not override env SOULSHACK_SANDBOX=true")
+	}
+}
+
+func TestYAMLFlatAndNestedFormats(t *testing.T) {
+	t.Run("README nested format", func(t *testing.T) {
+		yamlPath := writeYAML(t, `
+server:
+  nick: "soulshack"
+  server: "irc.example.com"
+  port: 6697
+  channel: "#soulshack"
+  tls: true
+
+bot:
+  admins: ["nick!user@host"]
+  tools:
+    - "examples/tools/datetime.sh"
+    - "examples/tools/news.py"
+`)
+		cfg := parseConfig(t, "--config", yamlPath)
+		if cfg.Server.Nick != "soulshack" || cfg.Server.Server != "irc.example.com" || cfg.Server.Port != 6697 || cfg.Server.Channel != "#soulshack" || !cfg.Server.SSL {
+			t.Fatalf("unexpected server config: %+v", cfg.Server)
+		}
+		if !slices.Equal(cfg.Bot.Admins, []string{"nick!user@host"}) {
+			t.Fatalf("admins = %v", cfg.Bot.Admins)
+		}
+		if !slices.Equal(cfg.Bot.Tools, []string{"examples/tools/datetime.sh", "examples/tools/news.py"}) {
+			t.Fatalf("tools = %v", cfg.Bot.Tools)
+		}
+	})
+
+	t.Run("all nested sections", func(t *testing.T) {
+		yamlPath := writeYAML(t, `
+server:
+  nick: nestedbot
+  server: irc.libera.chat
+  port: 6697
+  channel: "#ops"
+  channelkey: secret
+  ssl: true
+  tlsinsecure: true
+  saslnick: sasluser
+  saslpass: saslpass
+bot:
+  admins:
+    - "alice!*@*"
+  verbose: true
+  loglevel: debug
+  logformat: json
+  addressed: false
+  prompt: "custom prompt"
+  greeting: "hi"
+  opwatcher: true
+  tools:
+    - "irc__op"
+  showthinkingaction: false
+  showtoolactions: false
+  urlwatcher: true
+  urlwatchersilent: true
+  sandbox: false
+  subagents: true
+  subagentmodel: "openai/gpt-5"
+  subagenttimeout: 20m
+  subagentmax: 8
+  subagentmaxperchat: 3
+model:
+  model: "anthropic/claude-opus-4-5"
+  maxtokens: 8192
+  temperature: 0.5
+  top_p: 0.9
+  thinkingeffort: high
+  stream: false
+session:
+  chunkmax: 300
+  maxcontext: 64000
+  ttl: 45m
+  path: "/tmp/soulshack-test.db"
+api:
+  timeout: 2m
+  openaikey: "sk-openai"
+  openaiurl: "https://api.example.com/v1"
+  anthropickey: "sk-ant"
+  geminikey: "gem-key"
+  ollamaurl: "http://127.0.0.1:11434"
+  ollamakey: "ol-key"
+  deepseekkey: "ds-key"
+  openrouterkey: "or-key"
+  huggingfacekey: "hf-key"
+`)
+		cfg := parseConfig(t, "--config", yamlPath)
+		if cfg.Server.Nick != "nestedbot" || !cfg.Server.SSL || !cfg.Server.TLSInsecure || cfg.Server.ChannelKey != "secret" {
+			t.Fatalf("server mismatch: %+v", cfg.Server)
+		}
+		if !cfg.Bot.Verbose || cfg.Bot.LogLevel != "debug" || cfg.Bot.LogFormat != "json" || cfg.Bot.Addressed || cfg.Bot.Sandbox || !cfg.Bot.Subagents || cfg.Bot.SubagentTimeout != 20*time.Minute || cfg.Bot.SubagentMax != 8 || cfg.Bot.SubagentMaxPerChat != 3 {
+			t.Fatalf("bot mismatch: %+v", cfg.Bot)
+		}
+		if cfg.Model.Model != "anthropic/claude-opus-4-5" || cfg.Model.MaxTokens != 8192 || cfg.Model.Temperature != 0.5 || cfg.Model.TopP != 0.9 || cfg.Model.ThinkingEffort != "high" || cfg.Model.Stream {
+			t.Fatalf("model mismatch: %+v", cfg.Model)
+		}
+		if cfg.Session.ChunkMax != 300 || cfg.Session.MaxContext != 64000 || cfg.Session.TTL != 45*time.Minute || cfg.Session.Path != "/tmp/soulshack-test.db" {
+			t.Fatalf("session mismatch: %+v", cfg.Session)
+		}
+		if cfg.API.Timeout != 2*time.Minute || cfg.API.OpenAIKey != "sk-openai" || cfg.API.OpenAIURL != "https://api.example.com/v1" || cfg.API.HuggingFaceKey != "hf-key" {
+			t.Fatalf("api mismatch: %+v", cfg.API)
+		}
+	})
+
+	t.Run("examples/chatbot.yml parses and validates", func(t *testing.T) {
+		cfg := parseConfig(t, "--config", filepath.Join("..", "..", "examples", "chatbot.yml"))
+		if cfg.Server.Nick != "chatbot" || cfg.Server.Channel != "#soulshack" {
+			t.Fatalf("unexpected example config server: %+v", cfg.Server)
+		}
+		if cfg.Session.TTL != 30*time.Minute || cfg.Session.MaxContext != 100000 {
+			t.Fatalf("unexpected example config session: %+v", cfg.Session)
+		}
+		if len(cfg.Bot.Tools) == 0 {
+			t.Fatal("expected tools loaded from examples/chatbot.yml")
+		}
+	})
+}
+
+func TestYAMLNullTreatedAsUnset(t *testing.T) {
+	yamlPath := writeYAML(t, `
+nick:
+channelkey: null
+openaikey: ~
+sandbox: null
+sessionduration:
+server:
+  saslpass:
+`)
+	cfg := parseConfig(t, "--config", yamlPath)
+	if cfg.Server.Nick != "soulshack" {
+		t.Fatalf("nick = %q, want default soulshack", cfg.Server.Nick)
+	}
+	if cfg.Server.ChannelKey != "" || cfg.API.OpenAIKey != "" || cfg.Server.SASLPass != "" {
+		t.Fatalf("null YAML values leaked: channelkey=%q openaikey=%q saslpass=%q", cfg.Server.ChannelKey, cfg.API.OpenAIKey, cfg.Server.SASLPass)
+	}
+	if !cfg.Bot.Sandbox {
+		t.Fatal("null sandbox should preserve default true")
+	}
+	if cfg.Session.TTL != 10*time.Minute {
+		t.Fatalf("null sessionduration = %s, want default 10m", cfg.Session.TTL)
+	}
+}
+
+func TestYAMLPreservesCommasInSlices(t *testing.T) {
+	yamlPath := writeYAML(t, `
+admins:
+  - "alice,jr!user@host.example"
+  - "bob!*@*"
+tool:
+  - "tools/path,with,commas/script.sh"
+  - "irc__op"
+`)
+	cfg := parseConfig(t, "--config", yamlPath)
+	wantAdmins := []string{"alice,jr!user@host.example", "bob!*@*"}
+	if !slices.Equal(cfg.Bot.Admins, wantAdmins) {
+		t.Fatalf("admins = %#v, want %#v", cfg.Bot.Admins, wantAdmins)
+	}
+	wantTools := []string{"tools/path,with,commas/script.sh", "irc__op"}
+	if !slices.Equal(cfg.Bot.Tools, wantTools) {
+		t.Fatalf("tools = %#v, want %#v", cfg.Bot.Tools, wantTools)
+	}
+}
+
+func TestYAMLStrictErrors(t *testing.T) {
+	t.Run("missing file fails fast", func(t *testing.T) {
+		_, err := parseConfigErr("--config", filepath.Join(t.TempDir(), "does-not-exist.yml"))
+		if err == nil {
+			t.Fatal("expected error for missing config file")
+		}
+	})
+
+	cases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"malformed syntax", "nick: [unclosed", "parse config file"},
+		{"non-mapping root", "- a\n- b\n", "must be a mapping"},
+		{"multiple documents", "nick: a\n---\nnick: b\n", "multiple YAML documents"},
+		{"unknown flat key", "nick: bot\nunknown_key: 123\n", "unknown configuration key"},
+		{"unknown nested server key", "server:\n  bogus: true\n", "unknown key"},
+		{"unknown nested bot key", "bot:\n  bogus: true\n", "unknown key"},
+		{"unknown nested model key", "model:\n  bogus: true\n", "unknown key"},
+		{"unknown nested session key", "session:\n  bogus: true\n", "unknown key"},
+		{"unknown nested api key", "api:\n  bogus: true\n", "unknown key"},
+		{"duplicate flat and nested setting", "nick: flat\nserver:\n  nick: nested\n", "duplicate setting"},
+		{"duplicate tool and tools", "tool: [irc__op]\ntools: [irc__names]\n", "duplicate setting"},
+		{"wrong type int", "port: \"6667\"\n", "must be an integer"},
+		{"wrong type bool", "tls: \"yes\"\n", "must be a boolean"},
+		{"wrong type duration", "apitimeout: bogus\n", "invalid duration"},
+		{"null item in slice", "tool:\n  - irc__op\n  - null\n", "cannot contain null entries"},
+		{"non-mapping bot section", "bot: true\n", "must be a mapping"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeYAML(t, tc.content)
+			_, err := parseConfigErr("--config", path)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfigPrecedenceAndPathResolution(t *testing.T) {
+	envYAML := writeYAML(t, "nick: from-env-yaml\nserver: env.irc.local\n")
+	cliYAML := writeYAML(t, "nick: from-cli-yaml\nserver: cli.irc.local\n")
+
+	t.Setenv("SOULSHACK_CONFIG", envYAML)
+
+	for _, args := range [][]string{
+		{"--config", cliYAML},
+		{"--config=" + cliYAML},
+		{"-b", cliYAML},
+		{"-b=" + cliYAML},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cfg := parseConfig(t, args...)
+			if cfg.Server.Nick != "from-cli-yaml" {
+				t.Fatalf("nick = %q, want from-cli-yaml (CLI config must beat SOULSHACK_CONFIG)", cfg.Server.Nick)
+			}
+			// Direct helper check as well.
+			fullArgs := append([]string{"soulshack"}, args...)
+			if got := config.ResolveConfigPath(fullArgs); got != cliYAML {
+				t.Fatalf("ResolveConfigPath(%v) = %q, want %q", fullArgs, got, cliYAML)
+			}
+		})
+	}
+
+	// Verify "--" stops ResolveConfigPath scanning so env is used.
+	if got := config.ResolveConfigPath([]string{"soulshack", "--", "--config", cliYAML}); got != envYAML {
+		t.Fatalf("ResolveConfigPath after -- = %q, want %q", got, envYAML)
+	}
+
+	// Verify CLI > Env > YAML > Default for a value flag.
+	t.Setenv("SOULSHACK_NICK", "from-env")
+	cfg := parseConfig(t, "--config", cliYAML)
+	if cfg.Server.Nick != "from-env" || cfg.Server.Server != "cli.irc.local" {
+		t.Fatalf("expected env nick + yaml server, got nick=%q server=%q", cfg.Server.Nick, cfg.Server.Server)
+	}
+	cfg = parseConfig(t, "--config", cliYAML, "--nick", "from-cli")
+	if cfg.Server.Nick != "from-cli" {
+		t.Fatalf("expected cli nick, got %q", cfg.Server.Nick)
+	}
+}
+
+func TestConfigurationValidation(t *testing.T) {
+	t.Run("CLI startup rejects invalid flags", func(t *testing.T) {
+		badCases := []struct {
+			name    string
+			args    []string
+			wantErr string
+		}{
+			{"zero apitimeout", []string{"--apitimeout", "0s"}, "apitimeout"},
+			{"negative apitimeout", []string{"--apitimeout", "-5s"}, "apitimeout"},
+			{"chunkmax 1", []string{"--chunkmax", "1"}, "chunkmax"},
+			{"chunkmax 3", []string{"--chunkmax", "3"}, "chunkmax"},
+			{"negative chunkmax", []string{"--chunkmax", "-1"}, "chunkmax"},
+			{"port 0", []string{"--port", "0"}, "port"},
+			{"port 70000", []string{"--port", "70000"}, "port"},
+			{"negative maxtokens", []string{"--maxtokens", "-1"}, "maxtokens"},
+			{"negative temperature", []string{"--temperature", "-0.1"}, "temperature"},
+			{"temperature > 2", []string{"--temperature", "2.5"}, "temperature"},
+			{"temperature NaN", []string{"--temperature", "NaN"}, "temperature"},
+			{"temperature +Inf", []string{"--temperature", "+Inf"}, "temperature"},
+			{"top_p < 0", []string{"--top_p", "-0.1"}, "top_p"},
+			{"top_p > 1", []string{"--top_p", "1.1"}, "top_p"},
+			{"top_p NaN", []string{"--top_p", "NaN"}, "top_p"},
+			{"top_p -Inf", []string{"--top_p", "-Inf"}, "top_p"},
+			{"invalid thinkingeffort", []string{"--thinkingeffort", "galaxybrain"}, "thinkingeffort"},
+			{"negative sessionduration", []string{"--sessionduration", "-1m"}, "sessionduration"},
+			{"negative maxcontext", []string{"--maxcontext", "-10"}, "maxcontext"},
+			{"invalid admin hostmask", []string{"--admins", "not-a-hostmask"}, "admin hostmask"},
+			{"invalid loglevel", []string{"--loglevel", "trace"}, "loglevel"},
+			{"invalid logformat", []string{"--logformat", "xml"}, "logformat"},
+			{"negative subagentmax", []string{"--subagentmax", "-1"}, "subagentmax"},
+			{"negative subagentmaxperchat", []string{"--subagentmaxperchat", "-1"}, "subagentmaxperchat"},
+			{"zero subagenttimeout when subagents enabled", []string{"--subagents", "--subagenttimeout", "0s"}, "subagenttimeout"},
+			{"empty nick", []string{"--nick", ""}, "nick"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parseConfigErr(tc.args...)
+				if err == nil {
+					t.Fatalf("expected validation error for %v, got nil", tc.args)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("valid boundary values accepted", func(t *testing.T) {
+		cfg := parseConfig(t,
+			"--chunkmax", "0",
+			"--maxtokens", "0",
+			"--temperature", "0",
+			"--top_p", "0",
+			"--thinkingeffort", "2048",
+			"--sessionduration", "0s",
+			"--admins", "alice!~a@host.example",
+		)
+		if cfg.Session.ChunkMax != 0 || cfg.Model.MaxTokens != 0 || cfg.Model.ThinkingEffort != "2048" {
+			t.Fatalf("unexpected valid boundary config: %+v %+v", cfg.Session, cfg.Model)
+		}
+
+		cfg = parseConfig(t, "--chunkmax", "4", "--temperature", "2", "--top_p", "1")
+		if cfg.Session.ChunkMax != 4 || cfg.Model.Temperature != 2 || cfg.Model.TopP != 1 {
+			t.Fatalf("unexpected upper boundary config: %+v %+v", cfg.Session, cfg.Model)
+		}
+	})
+
+	t.Run("YAML NaN and Inf rejected", func(t *testing.T) {
+		for _, yml := range []string{"temperature: .nan\n", "temperature: .inf\n", "top_p: -.inf\n"} {
+			path := writeYAML(t, yml)
+			if _, err := parseConfigErr("--config", path); err == nil {
+				t.Fatalf("expected error for YAML %q", yml)
+			}
+		}
+	})
+
+	t.Run("exported validators", func(t *testing.T) {
+		if err := config.ValidateTemperature(math.NaN()); err == nil {
+			t.Fatal("ValidateTemperature(NaN) should fail")
+		}
+		if err := config.ValidateTopP(math.Inf(1)); err == nil {
+			t.Fatal("ValidateTopP(+Inf) should fail")
+		}
+		if err := config.ValidateChunkMax(3); err == nil {
+			t.Fatal("ValidateChunkMax(3) should fail")
+		}
+		if err := config.ValidateChunkMax(4); err != nil {
+			t.Fatalf("ValidateChunkMax(4) failed: %v", err)
+		}
+		if err := config.ValidateAdminMask("nick!user@host"); err != nil {
+			t.Fatalf("ValidateAdminMask valid mask failed: %v", err)
+		}
+		if err := config.ValidateAdminMask("badmask"); err == nil {
+			t.Fatal("ValidateAdminMask invalid mask should fail")
+		}
+	})
 }
