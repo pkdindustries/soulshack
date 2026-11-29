@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -75,7 +77,21 @@ func (s *SystemImpl) syncRuntimeLocked(prev, next *config.Configuration) {
 	}
 }
 
+func (s *SystemImpl) beginOp() bool {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
 func (s *SystemImpl) AddTool(spec string, check func(*config.Configuration, *tools.ToolRegistry) error) (tools.LoadResult, error) {
+	if !s.beginOp() {
+		return tools.LoadResult{}, errors.New("system is shutting down")
+	}
+	defer s.wg.Done()
 	if check == nil {
 		check = llm.CheckContextBudget
 	}
@@ -83,6 +99,10 @@ func (s *SystemImpl) AddTool(spec string, check func(*config.Configuration, *too
 }
 
 func (s *SystemImpl) RemoveTool(pattern string) ([]string, bool, string) {
+	if !s.beginOp() {
+		return nil, false, ""
+	}
+	defer s.wg.Done()
 	return core.RemoveToolWithStore(&s.toolMu, s.Tools, s.Config, pattern)
 }
 
@@ -150,15 +170,26 @@ func (s *SystemImpl) Close(ctx context.Context) error {
 		}()
 
 		var errs []error
+		timedOut := false
 		select {
 		case <-done:
 		case <-ctx.Done():
+			timedOut = true
 			errs = append(errs, fmt.Errorf("shutdown timed out waiting for background tasks: %w", ctx.Err()))
 		}
 
 		if s.Tools != nil {
-			if err := s.Tools.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("close tools: %w", err))
+			if !timedOut {
+				s.toolMu.Lock()
+				if err := s.Tools.Close(); err != nil {
+					errs = append(errs, fmt.Errorf("close tools: %w", err))
+				}
+				s.toolMu.Unlock()
+			} else if s.toolMu.TryLock() {
+				if err := s.Tools.Close(); err != nil {
+					errs = append(errs, fmt.Errorf("close tools: %w", err))
+				}
+				s.toolMu.Unlock()
 			}
 		}
 		if s.Memory != nil {
@@ -169,10 +200,43 @@ func (s *SystemImpl) Close(ctx context.Context) error {
 	return s.closeErr
 }
 
-// newSandbox is a hook for tests to simulate sandbox setup failure.
-var newSandbox = sandbox.New
+// newSandbox and probeSandbox are hooks for tests to simulate sandbox setup/probe behavior.
+var (
+	newSandbox   = sandbox.New
+	probeSandbox = sandbox.Probe
+)
+
+// isSoulshackEnv reports whether name is a soulshack configuration environment variable.
+func isSoulshackEnv(name string) bool {
+	return strings.HasPrefix(strings.ToUpper(name), "SOULSHACK_")
+}
+
+// scrubSoulshackEnv removes all SOULSHACK_* environment variables from the current process
+// after configuration has been loaded so neither sandboxed nor unsandboxed tool subprocesses
+// can read API keys, SASL passwords, channel keys, or other bot configuration from the environment.
+func scrubSoulshackEnv() []string {
+	var scrubbed []string
+	for _, entry := range os.Environ() {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok || !isSoulshackEnv(name) {
+			continue
+		}
+		if err := os.Unsetenv(name); err != nil {
+			slog.Warn("env_scrub_failed", "name", name, "error", err)
+			continue
+		}
+		scrubbed = append(scrubbed, name)
+	}
+	if len(scrubbed) > 0 {
+		slog.Debug("env_scrubbed", "count", len(scrubbed), "names", scrubbed)
+	}
+	return scrubbed
+}
 
 func NewSystem(c *config.Configuration) (core.System, error) {
+	// Scrub SOULSHACK_* env vars before any probe or tool subprocess can be spawned.
+	scrubSoulshackEnv()
+
 	runCtx, runCancel := context.WithCancel(context.Background())
 	s := &SystemImpl{
 		Config:    config.NewStore(c),
@@ -184,9 +248,14 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 	regOpts := []tools.RegistryOption{tools.WithNativeTools()}
 	if c.Bot.Sandbox {
 		baseCfg := sandbox.DefaultConfig()
-		if _, err := newSandbox(baseCfg); err != nil {
+		sb, err := newSandbox(baseCfg)
+		if err != nil {
 			runCancel()
-			return nil, fmt.Errorf("initialize sandbox: %w", err)
+			return nil, fmt.Errorf("initialize sandbox: %w (install the platform sandbox backend or pass --sandbox=false to run tools unsandboxed)", err)
+		}
+		if err := probeSandbox(sb); err != nil {
+			runCancel()
+			return nil, fmt.Errorf("sandbox probe failed: %w (verify the sandbox backend can execute in this environment or pass --sandbox=false to run tools unsandboxed)", err)
 		}
 		regOpts = append(regOpts, tools.WithSandboxFactory(newSandbox, baseCfg))
 		slog.Info("sandbox_enabled")

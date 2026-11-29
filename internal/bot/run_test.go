@@ -1,8 +1,22 @@
 package bot
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/lrstanley/girc"
+
+	"pkdindustries/soulshack/internal/behaviors"
+	"pkdindustries/soulshack/internal/core"
+	"pkdindustries/soulshack/internal/irc"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -14,7 +28,7 @@ func TestCommandRegistryRegistersAgentsOnlyWhenEnabled(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { sys.GetMemory().Close() })
+		t.Cleanup(func() { _ = sys.Close(context.Background()) })
 
 		reg := newCommandRegistry(sys)
 		if _, ok := reg.Get("/clear"); !ok {
@@ -25,4 +39,437 @@ func TestCommandRegistryRegistersAgentsOnlyWhenEnabled(t *testing.T) {
 			t.Fatalf("subagents=%v: /agents registered = %v, want %v", enabled, ok, enabled)
 		}
 	}
+}
+
+func TestVersionIsMutableVar(t *testing.T) {
+	orig := Version
+	Version = "1.2.3-test"
+	t.Cleanup(func() { Version = orig })
+
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	plain := ansiRe.ReplaceAllString(GetBanner(), "")
+	if !strings.Contains(plain, "[v1.2.3-test]") {
+		t.Fatalf("GetBanner() did not include injected Version, got:\n%s", plain)
+	}
+}
+
+func TestNewIRCClientRecoversHandlerPanic(t *testing.T) {
+	var logBuf bytes.Buffer
+	origLogger := core.GetLogger()
+	core.SetLogger(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { core.SetLogger(origLogger) })
+
+	cfg := mocktest.DefaultTestConfig()
+	client := newIRCClient(cfg)
+	if client.Config.RecoverFunc == nil {
+		t.Fatal("girc.Config.RecoverFunc must be set")
+	}
+
+	client.Handlers.Add(girc.PRIVMSG, func(_ *girc.Client, _ girc.Event) {
+		panic("boom in sync handler")
+	})
+
+	// Must recover rather than crashing the process.
+	client.RunHandlers(&girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"#test", "hello"},
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "irc_handler_panic") || !strings.Contains(logged, "boom in sync handler") {
+		t.Fatalf("expected panic to be logged with details, got: %s", logged)
+	}
+	if !strings.Contains(logged, "stack=") {
+		t.Fatalf("expected stack trace in panic log, got: %s", logged)
+	}
+}
+
+type blockingBehavior struct {
+	started chan struct{}
+	release chan struct{}
+	done    atomic.Bool
+}
+
+func (b *blockingBehavior) Name() string     { return "blocking" }
+func (b *blockingBehavior) Events() []string { return []string{girc.PRIVMSG} }
+func (b *blockingBehavior) Check(_ irc.ChatContextInterface, _ *girc.Event) bool {
+	return true
+}
+func (b *blockingBehavior) Execute(ctx irc.ChatContextInterface, _ *girc.Event) {
+	close(b.started)
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+	}
+	time.Sleep(10 * time.Millisecond)
+	b.done.Store(true)
+}
+
+type panickingBehavior struct {
+	ran chan struct{}
+}
+
+func (b *panickingBehavior) Name() string     { return "panicking" }
+func (b *panickingBehavior) Events() []string { return []string{girc.NOTICE} }
+func (b *panickingBehavior) Check(_ irc.ChatContextInterface, _ *girc.Event) bool {
+	return true
+}
+func (b *panickingBehavior) Execute(_ irc.ChatContextInterface, _ *girc.Event) {
+	defer close(b.ran)
+	panic("boom in behavior")
+}
+
+func TestEventHandlersTrackedBySystemCloseAndRecoverPanics(t *testing.T) {
+	var logBuf bytes.Buffer
+	origLogger := core.GetLogger()
+	core.SetLogger(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { core.SetLogger(origLogger) })
+
+	cfg := mocktest.DefaultTestConfig()
+	sys, err := NewSystem(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := behaviors.NewRegistry()
+	blk := &blockingBehavior{started: make(chan struct{}), release: make(chan struct{})}
+	pan := &panickingBehavior{ran: make(chan struct{})}
+	reg.Register(blk)
+	reg.Register(pan)
+
+	client := newIRCClient(cfg)
+	fatalErr := make(chan error, 1)
+	var connected atomic.Bool
+	registerEventHandlers(context.Background(), sys, client, reg, fatalErr, &connected)
+
+	// CONNECTED handler sets connected flag.
+	client.RunHandlers(&girc.Event{Command: girc.CONNECTED})
+	if !connected.Load() {
+		t.Fatal("CONNECTED event did not set connected flag")
+	}
+
+	// Panicking behavior inside tracked handler must recover and log stack trace.
+	client.RunHandlers(&girc.Event{
+		Command: girc.NOTICE,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"#test", "hi"},
+	})
+	select {
+	case <-pan.ran:
+	case <-time.After(time.Second):
+		t.Fatal("panicking behavior did not run")
+	}
+
+	// Blocking behavior must be drained by sys.Close before returning.
+	client.RunHandlers(&girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"#test", "block"},
+	})
+	select {
+	case <-blk.started:
+	case <-time.After(time.Second):
+		t.Fatal("blocking behavior did not start")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := sys.Close(closeCtx); err != nil {
+		t.Fatalf("sys.Close returned error: %v", err)
+	}
+	if !blk.done.Load() {
+		t.Fatal("sys.Close returned before tracked IRC event handler finished")
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "irc_event_panic") || !strings.Contains(logged, "boom in behavior") || !strings.Contains(logged, "stack=") {
+		t.Fatalf("expected recovered behavior panic with stack trace, got: %s", logged)
+	}
+}
+
+func TestShutdownWatcherExitsOnEarlyReturnAndParentCancel(t *testing.T) {
+	t.Run("early return exits without leaking goroutine", func(t *testing.T) {
+		var quitCalled, closeCalled atomic.Bool
+		runCtx, stop := startShutdownWatcher(
+			context.Background(),
+			func() { quitCalled.Store(true) },
+			func() { closeCalled.Store(true) },
+		)
+		stop()
+		if runCtx.Err() == nil {
+			t.Fatal("runCtx should be canceled after stop")
+		}
+		if quitCalled.Load() {
+			t.Fatal("onQuit should not be called when parent ctx was not canceled")
+		}
+		if !closeCalled.Load() {
+			t.Fatal("onClose should be called on early return")
+		}
+	})
+
+	t.Run("parent cancel triggers quit", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var quitCalled, closeCalled atomic.Bool
+		quitDone := make(chan struct{})
+		_, stop := startShutdownWatcher(
+			ctx,
+			func() {
+				quitCalled.Store(true)
+				close(quitDone)
+			},
+			func() { closeCalled.Store(true) },
+		)
+		cancel()
+		select {
+		case <-quitDone:
+		case <-time.After(time.Second):
+			t.Fatal("onQuit was not invoked on parent cancel")
+		}
+		stop()
+		if !quitCalled.Load() {
+			t.Fatal("expected onQuit to be called")
+		}
+		if closeCalled.Load() {
+			t.Fatal("onClose should not be called when parent ctx was canceled")
+		}
+	})
+}
+
+func TestReconnectPolicyExponentialBackoffAndJitter(t *testing.T) {
+	// Deterministic midpoint (rand=0.5 => jitter factor 1.0) checks exponential doubling + cap.
+	p := reconnectPolicy{
+		baseDelay:      2 * time.Second,
+		maxDelay:       60 * time.Second,
+		jitterFraction: 0.25,
+		randFloat64:    func() float64 { return 0.5 },
+	}
+	want := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		32 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	}
+	for i, w := range want {
+		if got := p.delayForAttempt(i); got != w {
+			t.Fatalf("attempt %d: delay = %v, want %v", i, got, w)
+		}
+	}
+
+	// Lower jitter bound (rand=0.0 => 0.75x) and upper bound (rand=1.0 => 1.25x, clamped to maxDelay).
+	pLow := p
+	pLow.randFloat64 = func() float64 { return 0.0 }
+	if got := pLow.delayForAttempt(0); got != 1500*time.Millisecond {
+		t.Fatalf("low jitter attempt 0 = %v, want 1.5s", got)
+	}
+	pHigh := p
+	pHigh.randFloat64 = func() float64 { return 1.0 }
+	if got := pHigh.delayForAttempt(0); got != 2500*time.Millisecond {
+		t.Fatalf("high jitter attempt 0 = %v, want 2.5s", got)
+	}
+	if got := pHigh.delayForAttempt(10); got != 60*time.Second {
+		t.Fatalf("high jitter cap = %v, want 60s", got)
+	}
+}
+
+func TestRunConnectLoopReconnectsOnCleanEOFAndResetsAfterConnected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var connected atomic.Bool
+	var attempts int
+	var recordedDelays []time.Duration
+
+	policy := reconnectPolicy{
+		maxRetries:     3,
+		baseDelay:      2 * time.Second,
+		maxDelay:       60 * time.Second,
+		jitterFraction: 0,
+		sleep: func(_ context.Context, _ <-chan error, d time.Duration) (error, bool) {
+			recordedDelays = append(recordedDelays, d)
+			return nil, false
+		},
+	}
+
+	// Simulate 8 total cycles (>> maxRetries=3):
+	// 1-2: initial failures (backoff 2s, 4s)
+	// 3: connects, then drops with clean nil EOF -> counter resets, backoff resets to 2s!
+	// 4: fails -> backoff 4s
+	// 5: connects, then drops with network error -> counter resets, backoff resets to 2s!
+	// 6: connects, then drops cleanly -> counter resets, backoff resets to 2s!
+	// 7: connects, then cancels ctx cleanly -> returns nil!
+	err := runConnectLoop(
+		ctx,
+		func() error {
+			attempts++
+			switch attempts {
+			case 1, 2:
+				return errors.New("dial refused")
+			case 3:
+				connected.Store(true)
+				return nil // unexpected clean EOF
+			case 4:
+				return errors.New("transient dns error")
+			case 5:
+				connected.Store(true)
+				return errors.New("connection reset by peer")
+			case 6:
+				connected.Store(true)
+				return nil // another clean EOF
+			case 7:
+				connected.Store(true)
+				cancel()
+				return nil
+			default:
+				t.Fatalf("unexpected attempt %d", attempts)
+				return nil
+			}
+		},
+		connected.Load,
+		func() { connected.Store(false) },
+		make(chan error, 1),
+		policy,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("runConnectLoop returned unexpected error: %v", err)
+	}
+	if attempts != 7 {
+		t.Fatalf("attempts = %d, want 7", attempts)
+	}
+	wantDelays := []time.Duration{
+		2 * time.Second, // after attempt 1 fail
+		4 * time.Second, // after attempt 2 fail
+		2 * time.Second, // after attempt 3 connected + clean EOF (reset!)
+		4 * time.Second, // after attempt 4 fail
+		2 * time.Second, // after attempt 5 connected + error (reset!)
+		2 * time.Second, // after attempt 6 connected + clean EOF (reset!)
+	}
+	if len(recordedDelays) != len(wantDelays) {
+		t.Fatalf("delays = %v, want %v", recordedDelays, wantDelays)
+	}
+	for i := range wantDelays {
+		if recordedDelays[i] != wantDelays[i] {
+			t.Fatalf("delay[%d] = %v, want %v (all: %v)", i, recordedDelays[i], wantDelays[i], recordedDelays)
+		}
+	}
+}
+
+func TestRunConnectLoopStopsAtMaxRetriesAndFatalAndCancel(t *testing.T) {
+	t.Run("stops after max consecutive failures", func(t *testing.T) {
+		var attempts int
+		var delays []time.Duration
+		policy := reconnectPolicy{
+			maxRetries:     4,
+			baseDelay:      2 * time.Second,
+			maxDelay:       60 * time.Second,
+			jitterFraction: 0,
+			sleep: func(_ context.Context, _ <-chan error, d time.Duration) (error, bool) {
+				delays = append(delays, d)
+				return nil, false
+			},
+		}
+
+		err := runConnectLoop(
+			context.Background(),
+			func() error {
+				attempts++
+				return errors.New("unreachable")
+			},
+			func() bool { return false },
+			nil,
+			make(chan error, 1),
+			policy,
+			nil,
+		)
+		if err == nil || !strings.Contains(err.Error(), "4 consecutive attempts") || !strings.Contains(err.Error(), "unreachable") {
+			t.Fatalf("err = %v, want 4 consecutive attempts wrapping unreachable", err)
+		}
+		if attempts != 4 {
+			t.Fatalf("attempts = %d, want 4", attempts)
+		}
+		// Must sleep between attempts only (3 sleeps for 4 attempts), not after final failure.
+		if len(delays) != 3 || delays[0] != 2*time.Second || delays[1] != 4*time.Second || delays[2] != 8*time.Second {
+			t.Fatalf("delays = %v, want [2s 4s 8s]", delays)
+		}
+	})
+
+	t.Run("stops immediately on fatal error without reconnecting", func(t *testing.T) {
+		fatalCh := make(chan error, 1)
+		sentinel := errors.New("nick already in use")
+		var attempts int
+		sleepCalled := false
+		policy := reconnectPolicy{
+			maxRetries: 5,
+			baseDelay:  time.Second,
+			maxDelay:   10 * time.Second,
+			sleep: func(_ context.Context, _ <-chan error, _ time.Duration) (error, bool) {
+				sleepCalled = true
+				return nil, false
+			},
+		}
+
+		err := runConnectLoop(
+			context.Background(),
+			func() error {
+				attempts++
+				fatalCh <- sentinel
+				return nil
+			},
+			func() bool { return true },
+			nil,
+			fatalCh,
+			policy,
+			nil,
+		)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want %v", err, sentinel)
+		}
+		if attempts != 1 || sleepCalled {
+			t.Fatalf("attempts=%d sleepCalled=%v, want 1 and false", attempts, sleepCalled)
+		}
+	})
+
+	t.Run("stops cleanly when ctx canceled during backoff sleep", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		sleepStarted := make(chan struct{})
+
+		policy := reconnectPolicy{
+			maxRetries:     5,
+			baseDelay:      10 * time.Second,
+			maxDelay:       60 * time.Second,
+			jitterFraction: 0,
+			sleep: func(ctx context.Context, fatalErr <-chan error, d time.Duration) (error, bool) {
+				close(sleepStarted)
+				return sleepWithCancel(ctx, fatalErr, d)
+			},
+		}
+
+		var loopErr error
+		go func() {
+			defer wg.Done()
+			loopErr = runConnectLoop(
+				ctx,
+				func() error { return errors.New("dial failed") },
+				func() bool { return false },
+				nil,
+				make(chan error, 1),
+				policy,
+				nil,
+			)
+		}()
+
+		<-sleepStarted
+		cancel()
+		wg.Wait()
+
+		if loopErr != nil {
+			t.Fatalf("loopErr = %v, want nil on ctx cancel", loopErr)
+		}
+	})
 }

@@ -5,6 +5,10 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lrstanley/girc"
@@ -16,7 +20,105 @@ import (
 	"pkdindustries/soulshack/internal/irc"
 )
 
-// Run starts the IRC bot with the given configuration
+const (
+	defaultMaxRetries     = 5
+	defaultRetryBaseDelay = 2 * time.Second
+	defaultRetryMaxDelay  = 60 * time.Second
+	defaultRetryJitter    = 0.25
+	defaultShutdownWait   = 10 * time.Second
+)
+
+type reconnectPolicy struct {
+	maxRetries     int
+	baseDelay      time.Duration
+	maxDelay       time.Duration
+	jitterFraction float64
+	randFloat64    func() float64
+	sleep          func(ctx context.Context, fatalErr <-chan error, d time.Duration) (error, bool)
+}
+
+func defaultReconnectPolicy() reconnectPolicy {
+	return reconnectPolicy{
+		maxRetries:     defaultMaxRetries,
+		baseDelay:      defaultRetryBaseDelay,
+		maxDelay:       defaultRetryMaxDelay,
+		jitterFraction: defaultRetryJitter,
+		randFloat64:    rand.Float64,
+		sleep:          sleepWithCancel,
+	}
+}
+
+func (p reconnectPolicy) delayForAttempt(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	base := p.baseDelay
+	if base <= 0 {
+		base = defaultRetryBaseDelay
+	}
+	maxDelay := p.maxDelay
+	if maxDelay <= 0 {
+		maxDelay = defaultRetryMaxDelay
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+
+	delay := base
+	for range attempt {
+		if delay >= maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+
+	jitter := p.jitterFraction
+	if jitter > 0 {
+		rng := p.randFloat64
+		if rng == nil {
+			rng = rand.Float64
+		}
+		// Scale delay by [1 - jitter, 1 + jitter], clamped to [0, maxDelay].
+		factor := 1.0 + (rng()*2.0-1.0)*jitter
+		if factor < 0 {
+			factor = 0
+		}
+		jittered := time.Duration(float64(delay) * factor)
+		if jittered > maxDelay {
+			jittered = maxDelay
+		}
+		delay = jittered
+	}
+	return delay
+}
+
+// sleepWithCancel waits for d unless ctx is canceled or fatalErr fires.
+// Returns (fatalErr, true) if stopped early, or (nil, false) when the timer fires.
+func sleepWithCancel(ctx context.Context, fatalErr <-chan error, d time.Duration) (error, bool) {
+	if d <= 0 {
+		select {
+		case <-ctx.Done():
+			return nil, true
+		case fErr := <-fatalErr:
+			return fErr, true
+		default:
+			return nil, false
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, true
+	case fErr := <-fatalErr:
+		return fErr, true
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+// Run starts the IRC bot with the given configuration.
 func Run(ctx context.Context, cfg *config.Configuration) error {
 	level := cfg.Bot.LogLevel
 	if cfg.Bot.Verbose {
@@ -29,32 +131,20 @@ func Run(ctx context.Context, cfg *config.Configuration) error {
 		return err
 	}
 	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownWait)
 		defer cancel()
 		if err := sys.Close(shutdownCtx); err != nil {
 			slog.Error("system_close_failed", "error", err)
 		}
 	}()
 
-	// Initialize command registry
-	cmdRegistry := newCommandRegistry(sys)
+	behaviorRegistry := newBehaviorRegistry(sys, cfg)
+	ircClient := newIRCClient(cfg)
 
-	// Initialize behavior registry (order matters: passive watchers first, addressed last as fallback)
-	behaviorRegistry := behaviors.NewRegistry()
-	// Lifecycle behaviors
-	behaviorRegistry.Register(&behaviors.ConnectedBehavior{})
-	behaviorRegistry.Register(&behaviors.NickErrorBehavior{})
-	behaviorRegistry.Register(&behaviors.ChannelErrorBehavior{})
-	// Reactive behaviors
-	behaviorRegistry.Register(&behaviors.URLBehavior{})
-	behaviorRegistry.Register(&behaviors.OpBehavior{})
-	behaviorRegistry.Register(&behaviors.JoinBehavior{BotNick: cfg.Server.Nick})
-	behaviorRegistry.Register(&behaviors.AddressedBehavior{CmdRegistry: cmdRegistry})
-	behaviorRegistry.Register(&behaviors.NonAddressedBehavior{CmdRegistry: cmdRegistry})
+	return runWithIRCClient(ctx, sys, ircClient, behaviorRegistry, defaultReconnectPolicy())
+}
 
-	// Channel for fatal IRC errors (nick taken, channel join failures)
-	fatalErr := make(chan error, 1)
-
+func newIRCClient(cfg *config.Configuration) *girc.Client {
 	ircClient := girc.New(girc.Config{
 		Server:    cfg.Server.Server,
 		Port:      cfg.Server.Port,
@@ -66,6 +156,7 @@ func Run(ctx context.Context, cfg *config.Configuration) error {
 		HandleNickCollide: func(oldNick string) string {
 			return "" // Don't auto-retry, we handle it via ERR_NICKNAMEINUSE
 		},
+		RecoverFunc: logIRCHandlerPanic,
 	})
 
 	if cfg.Server.SASLNick != "" && cfg.Server.SASLPass != "" {
@@ -75,70 +166,228 @@ func Run(ctx context.Context, cfg *config.Configuration) error {
 		}
 	}
 
-	go func() {
-		<-ctx.Done()
-		ircClient.Quit("Shutting down...")
-		slog.Info("irc_client_closed")
-	}()
+	return ircClient
+}
 
-	// Single global handler routes all events through the behavior registry
-	ircClient.Handlers.AddBg(girc.ALL_EVENTS, func(client *girc.Client, e girc.Event) {
+func newBehaviorRegistry(sys core.System, cfg *config.Configuration) *behaviors.Registry {
+	cmdRegistry := newCommandRegistry(sys)
+
+	// Order matters: passive watchers first, addressed last as fallback.
+	behaviorRegistry := behaviors.NewRegistry()
+	// Lifecycle behaviors
+	behaviorRegistry.Register(&behaviors.ConnectedBehavior{})
+	behaviorRegistry.Register(&behaviors.NickErrorBehavior{})
+	behaviorRegistry.Register(&behaviors.ChannelErrorBehavior{})
+	// Reactive behaviors
+	behaviorRegistry.Register(&behaviors.URLBehavior{})
+	behaviorRegistry.Register(&behaviors.OpBehavior{})
+	// BotNick serves as startup fallback; live nick comes from the IRC client when available.
+	behaviorRegistry.Register(&behaviors.JoinBehavior{BotNick: cfg.Server.Nick})
+	behaviorRegistry.Register(&behaviors.AddressedBehavior{CmdRegistry: cmdRegistry})
+	behaviorRegistry.Register(&behaviors.NonAddressedBehavior{CmdRegistry: cmdRegistry})
+	return behaviorRegistry
+}
+
+func logIRCHandlerPanic(_ *girc.Client, e *girc.HandlerError) {
+	if e == nil {
+		return
+	}
+	slog.Error("irc_handler_panic",
+		"event", e.Event.Command,
+		"handler_id", e.ID,
+		"file", e.File,
+		"line", e.Line,
+		"func", e.Func,
+		"panic", e.Panic,
+		"stack", string(e.Stack),
+	)
+}
+
+func recoverEventPanic(event string) {
+	if r := recover(); r != nil {
+		slog.Error("irc_event_panic",
+			"event", event,
+			"panic", r,
+			"stack", string(debug.Stack()),
+		)
+	}
+}
+
+// registerEventHandlers wires girc event dispatch so every active handler is tracked by
+// sys.Go (and therefore drained by sys.Close) and protected against panics.
+func registerEventHandlers(
+	runCtx context.Context,
+	sys core.System,
+	ircClient *girc.Client,
+	behaviorRegistry *behaviors.Registry,
+	fatalErr chan<- error,
+	connected *atomic.Bool,
+) {
+	if connected != nil {
+		ircClient.Handlers.Add(girc.CONNECTED, func(_ *girc.Client, _ girc.Event) {
+			connected.Store(true)
+		})
+	}
+
+	// Use synchronous Add to dispatch into sys.Go so sys.wg is incremented before
+	// girc's RunHandlers returns, eliminating any drain race with sys.Close.
+	ircClient.Handlers.Add(girc.ALL_EVENTS, func(client *girc.Client, e girc.Event) {
 		if !behaviorRegistry.Handles(e.Command) {
 			return
 		}
-		chatCtx, cancel := irc.NewChatContext(ctx, sys, client, &e, fatalErr)
-		defer cancel()
-		behaviorRegistry.Process(chatCtx, &e)
-	})
+		ev := e
+		if !sys.Go(func(sysCtx context.Context) {
+			defer recoverEventPanic(ev.Command)
+			handlerCtx, cancelHandler := context.WithCancel(runCtx)
+			defer cancelHandler()
+			stop := context.AfterFunc(sysCtx, cancelHandler)
+			defer stop()
 
-	// Reconnect loop
-	const maxRetries = 5
-	for i := range maxRetries {
+			chatCtx, cancel := irc.NewChatContext(handlerCtx, sys, client, &ev, fatalErr)
+			defer cancel()
+			behaviorRegistry.Process(chatCtx, &ev)
+		}) {
+			slog.Debug("irc_event_dropped_closing", "event", ev.Command)
+		}
+	})
+}
+
+// startShutdownWatcher returns a child context of ctx and a stop function that cancels it
+// and waits for the watcher goroutine to exit, ensuring the watcher never leaks on early return.
+func startShutdownWatcher(ctx context.Context, onQuit, onClose func()) (context.Context, func()) {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-runCtx.Done()
+		if ctx.Err() != nil {
+			if onQuit != nil {
+				onQuit()
+			}
+			slog.Info("irc_client_closed")
+		} else if onClose != nil {
+			onClose()
+		}
+	}()
+	return runCtx, func() {
+		cancelRun()
+		wg.Wait()
+	}
+}
+
+func runWithIRCClient(
+	ctx context.Context,
+	sys core.System,
+	ircClient *girc.Client,
+	behaviorRegistry *behaviors.Registry,
+	policy reconnectPolicy,
+) error {
+	// Channel for fatal IRC errors (nick taken, channel join failures)
+	fatalErr := make(chan error, 1)
+	var connected atomic.Bool
+
+	runCtx, stopWatcher := startShutdownWatcher(
+		ctx,
+		func() { ircClient.Quit("Shutting down...") },
+		ircClient.Close,
+	)
+	defer stopWatcher()
+
+	registerEventHandlers(runCtx, sys, ircClient, behaviorRegistry, fatalErr, &connected)
+
+	logFields := []any{
+		"server", ircClient.Config.Server,
+		"port", ircClient.Config.Port,
+		"tls", ircClient.Config.SSL,
+		"sasl", ircClient.Config.SASL != nil,
+	}
+
+	return runConnectLoop(
+		ctx,
+		ircClient.Connect,
+		connected.Load,
+		func() { connected.Store(false) },
+		fatalErr,
+		policy,
+		logFields,
+	)
+}
+
+// runConnectLoop manages IRC connection attempts with exponential backoff + jitter,
+// reconnects on unexpected clean disconnects, and resets the retry budget after any
+// connection that reaches the CONNECTED state.
+func runConnectLoop(
+	ctx context.Context,
+	connect func() error,
+	wasConnected func() bool,
+	resetConnected func(),
+	fatalErr <-chan error,
+	policy reconnectPolicy,
+	logFields []any,
+) error {
+	sleepFn := policy.sleep
+	if sleepFn == nil {
+		sleepFn = sleepWithCancel
+	}
+
+	consecutiveFailures := 0
+	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-
-		slog.Info("server_connecting",
-			"server", ircClient.Config.Server,
-			"port", ircClient.Config.Port,
-			"tls", ircClient.Config.SSL,
-			"sasl", ircClient.Config.SASL != nil,
-		)
-
-		if err := ircClient.Connect(); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-
-			// Check for fatal IRC errors (nick taken, channel join failures)
-			select {
-			case fErr := <-fatalErr:
-				return fErr
-			default:
-			}
-
-			slog.Error("connection_failed", "error", err)
-			slog.Info("connection_retry", "delay_sec", 5, "attempt", i+1, "max_attempts", maxRetries)
-
-			select {
-			case <-time.After(5 * time.Second):
-				continue
-			case <-ctx.Done():
-				return nil
-			}
-		}
-
-		// Check for fatal IRC errors after successful connection closed
 		select {
 		case fErr := <-fatalErr:
 			return fErr
 		default:
 		}
 
-		return nil
-	}
+		if resetConnected != nil {
+			resetConnected()
+		}
+		slog.Info("server_connecting", logFields...)
 
-	return fmt.Errorf("failed to connect after %d attempts", maxRetries)
+		err := connect()
+
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		select {
+		case fErr := <-fatalErr:
+			return fErr
+		default:
+		}
+
+		if wasConnected != nil && wasConnected() {
+			consecutiveFailures = 0
+		}
+
+		if err != nil {
+			slog.Error("connection_failed", "error", err)
+		} else {
+			slog.Warn("connection_closed_unexpectedly")
+		}
+
+		consecutiveFailures++
+		if policy.maxRetries > 0 && consecutiveFailures >= policy.maxRetries {
+			if err != nil {
+				return fmt.Errorf("failed to connect after %d consecutive attempts: %w", consecutiveFailures, err)
+			}
+			return fmt.Errorf("disconnected %d consecutive times without staying connected", consecutiveFailures)
+		}
+
+		delay := policy.delayForAttempt(consecutiveFailures - 1)
+		slog.Info("connection_retry",
+			"delay", delay.String(),
+			"attempt", consecutiveFailures,
+			"max_attempts", policy.maxRetries,
+		)
+
+		if fErr, stopped := sleepFn(ctx, fatalErr, delay); stopped {
+			return fErr
+		}
+	}
 }
 
 func newCommandRegistry(sys core.System) *commands.Registry {
