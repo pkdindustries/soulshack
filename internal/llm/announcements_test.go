@@ -17,7 +17,7 @@ func TestSilentTurnSuppressesCompletionAnnouncements(t *testing.T) {
 	cfg := turn.GetConfig()
 	cfg.Bot.ShowThinkingAction, cfg.Bot.ShowToolActions = true, true
 	handler := newCallbackHandler(turn, turn.NewChunkWriter(make(chan string, 1)), cfg)
-	handler.startTime = time.Now().Add(-time.Minute)
+	handler.reasoningStart = time.Now().Add(-time.Minute)
 	handler.onReasoning("working")
 	handler.onToolStart([]messages.ChatMessageToolCall{{Name: "lookup"}})
 	checkContextUsage(turn, memory.ContextUsage{Compacted: true})

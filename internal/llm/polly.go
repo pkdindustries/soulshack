@@ -1,8 +1,13 @@
 package llm
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -39,21 +44,47 @@ func NewPollyLLM(config config.APIConfig) *PollyLLM {
 
 // ChatCompletionStream returns IRC output and the completion's final outcome.
 func (p *PollyLLM) ChatCompletionStream(turn *core.Turn, req *CompletionRequest) core.CompletionStream {
-	cfg := turn.GetConfig()
+	var denied []string
+	if turn.Silent {
+		denied = core.ChannelWriteTools(turn.GetSystem().GetToolRegistry())
+	}
+	return p.chatCompletionStream(turn, req, turn.GetConfig(), denied, turn.Silent)
+}
+
+func (p *PollyLLM) chatCompletionStream(
+	turn *core.Turn,
+	req *CompletionRequest,
+	cfg *config.Configuration,
+	denied []string,
+	restricted bool,
+) core.CompletionStream {
+	if cfg == nil {
+		cfg = turn.GetConfig()
+	}
 	req.BaseURL = baseURLForModel(req.Model, cfg.API)
 
 	output := make(chan string, 10)
 	done := make(chan error, 1)
 
 	go func() {
-		var err error
+		var runErr error
+		framer := turn.NewChunkWriter(output)
 		defer func() {
+			if r := recover(); r != nil {
+				loggerFor(turn).Error("agent_panic",
+					"panic", r,
+					"stack", string(debug.Stack()),
+				)
+				runErr = fmt.Errorf("agent panic: %v", r)
+				framer.Write("Error: internal error while generating response")
+				framer.Flush()
+			}
 			close(output)
-			done <- err
+			done <- runErr
 			close(done)
 		}()
 
-		registry, release := offeredRegistry(turn.GetSystem().GetToolRegistry(), req.Tools)
+		registry, release := offeredRegistry(turn.GetSystem().GetToolRegistry(), req.Tools, denied, restricted)
 		defer release()
 
 		agent := CreateAgent(p.client, registry, llm.AgentConfig{
@@ -63,21 +94,25 @@ func (p *PollyLLM) ChatCompletionStream(turn *core.Turn, req *CompletionRequest)
 		})
 		defer agent.Close()
 
-		framer := turn.NewChunkWriter(output)
 		cb := newCallbackHandler(turn, framer, cfg)
 
-		resp, err := agent.Run(turn, req, cb.build())
+		var resp *llm.AgentResponse
+		resp, runErr = agent.Run(turn, req, cb.build())
 
 		framer.Flush()
 
 		// Keep partial output on error: the tool calls happened, and polly ends it at a valid boundary.
 		if resp != nil {
-			if err := turn.Conversation.Append(resp.AllMessages); err != nil {
-				turn.GetLogger().Error("conversation_append_failed", "error", err)
+			if appendErr := turn.Conversation.Append(resp.AllMessages); appendErr != nil {
+				loggerFor(turn).Error("conversation_append_failed", "error", appendErr)
 			}
 		}
-		if err != nil {
-			turn.GetLogger().Error("agent_error", "error", err.Error())
+		if runErr != nil {
+			if errors.Is(runErr, context.Canceled) {
+				loggerFor(turn).Info("agent_canceled")
+			} else {
+				loggerFor(turn).Error("agent_error", "error", runErr.Error())
+			}
 			return
 		}
 		// Compacted is sticky: once summarized, later requests keep the summary.
@@ -96,6 +131,59 @@ func (p *PollyLLM) ChatCompletionStream(turn *core.Turn, req *CompletionRequest)
 	}()
 
 	return core.CompletionStream{Chunks: output, Done: done}
+}
+
+func loggerFor(ctx core.RuntimeContext) *slog.Logger {
+	if ctx != nil {
+		if l := ctx.GetLogger(); l != nil {
+			return l
+		}
+	}
+	return core.GetLogger()
+}
+
+// SanitizeError maps raw Go, network, and provider errors to concise, IRC-safe descriptions
+// so internal endpoints, credentials, and raw transport errors never leak to chat.
+func SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var limit *llm.ContextLimitError
+	if errors.As(err, &limit) {
+		return fmt.Sprintf("this needs about %d tokens of context and only %d fit", limit.EstimatedTokens, limit.Limit)
+	}
+	var overflow *llm.ContextOverflowError
+	if errors.As(err, &overflow) {
+		if overflow.Window > 0 {
+			return fmt.Sprintf("this does not fit the model's %d-token context window", overflow.Window)
+		}
+		return "this does not fit the model's context window"
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request timed out"
+	case errors.Is(err, context.Canceled):
+		return "request canceled"
+	case errors.Is(err, llm.ErrMaxIterations):
+		return "reached tool call limit"
+	case errors.Is(err, llm.ErrNotSignedIn):
+		return "provider authentication required"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if errors.Is(urlErr, context.DeadlineExceeded) {
+			return "request timed out"
+		}
+		return "could not reach LLM provider"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return "request timed out"
+		}
+		return "could not reach LLM provider"
+	}
+	return "LLM request failed"
 }
 
 // baseURLForModel returns the endpoint override for the model's provider, or "" for polly's default.
@@ -119,7 +207,9 @@ type callbackHandler struct {
 	turn             *core.Turn
 	framer           core.ChunkWriter
 	cfg              *config.Configuration
+	now              func() time.Time
 	startTime        time.Time
+	reasoningStart   time.Time
 	lastThinkingTime time.Time
 	toolCount        int
 }
@@ -129,8 +219,16 @@ func newCallbackHandler(turn *core.Turn, framer core.ChunkWriter, cfg *config.Co
 		turn:      turn,
 		framer:    framer,
 		cfg:       cfg,
+		now:       time.Now,
 		startTime: time.Now(),
 	}
+}
+
+func (h *callbackHandler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
 }
 
 func (h *callbackHandler) build() *llm.AgentCallbacks {
@@ -145,7 +243,7 @@ func (h *callbackHandler) build() *llm.AgentCallbacks {
 }
 
 func (h *callbackHandler) onComplete(response *messages.ChatMessage) {
-	duration := time.Since(h.startTime)
+	duration := h.clock().Sub(h.startTime)
 	inputTokens := response.GetInputTokens()
 	outputTokens := response.GetOutputTokens()
 
@@ -156,20 +254,23 @@ func (h *callbackHandler) onComplete(response *messages.ChatMessage) {
 	if h.toolCount > 0 {
 		fields = append(fields, "tool_count", h.toolCount)
 	}
-	h.turn.GetLogger().Info("request_complete", fields...)
+	loggerFor(h.turn).Info("request_complete", fields...)
 }
 
 func (h *callbackHandler) onReasoning(content string) {
-	h.turn.GetLogger().Debug("reasoning_chunk", "content", content)
+	loggerFor(h.turn).Debug("reasoning_chunk", "content", content)
 
 	if !h.cfg.Bot.ShowThinkingAction {
 		return
 	}
 
-	now := time.Now()
-	if now.Sub(h.startTime) > 30*time.Second {
+	now := h.clock()
+	if h.reasoningStart.IsZero() {
+		h.reasoningStart = now
+	}
+	if now.Sub(h.reasoningStart) > 30*time.Second {
 		if h.lastThinkingTime.IsZero() || now.Sub(h.lastThinkingTime) > 30*time.Second {
-			elapsed := now.Sub(h.startTime).Round(time.Second)
+			elapsed := now.Sub(h.reasoningStart).Round(time.Second)
 			h.turn.ReplyAction(fmt.Sprintf("is thinking... (%s)", elapsed))
 			h.lastThinkingTime = now
 		}
@@ -177,7 +278,10 @@ func (h *callbackHandler) onReasoning(content string) {
 }
 
 func (h *callbackHandler) onContent(content string) {
-	h.turn.GetLogger().Debug("oncontent_callback",
+	h.reasoningStart = time.Time{}
+	h.lastThinkingTime = time.Time{}
+
+	loggerFor(h.turn).Debug("oncontent_callback",
 		"content", content,
 		"content_len", len(content),
 	)
@@ -185,13 +289,15 @@ func (h *callbackHandler) onContent(content string) {
 }
 
 func (h *callbackHandler) onToolStart(calls []messages.ChatMessageToolCall) {
+	h.reasoningStart = time.Time{}
+	h.lastThinkingTime = time.Time{}
 	h.framer.Flush()
 
 	h.toolCount += len(calls)
 
 	// Log each tool
 	for _, tc := range calls {
-		h.turn.GetLogger().Info("tool_started", "tool", tc.Name)
+		loggerFor(h.turn).Info("tool_started", "tool", tc.Name)
 	}
 
 	if !h.cfg.Bot.ShowToolActions || len(calls) == 0 {
@@ -218,7 +324,7 @@ func (h *callbackHandler) onToolStart(calls []messages.ChatMessageToolCall) {
 
 func (h *callbackHandler) onToolEnd(tc messages.ChatMessageToolCall, result string, duration time.Duration, toolErr error) {
 	if toolErr != nil {
-		h.turn.GetLogger().Error("tool_failed",
+		loggerFor(h.turn).Error("tool_failed",
 			"tool", tc.Name,
 			"duration_ms", duration.Milliseconds(),
 			"error", toolErr.Error(),
@@ -227,10 +333,10 @@ func (h *callbackHandler) onToolEnd(tc messages.ChatMessageToolCall, result stri
 	}
 
 	preview := result
-	if len(preview) > 60 && !h.cfg.Bot.Verbose {
-		preview = preview[:60] + "..."
+	if !h.cfg.Bot.Verbose {
+		preview = truncatePreview(preview, 60)
 	}
-	h.turn.GetLogger().Info("tool_completed",
+	loggerFor(h.turn).Info("tool_completed",
 		"tool", tc.Name,
 		"duration_ms", duration.Milliseconds(),
 		"result_size", len(result),
@@ -239,7 +345,11 @@ func (h *callbackHandler) onToolEnd(tc messages.ChatMessageToolCall, result stri
 }
 
 func (h *callbackHandler) onError(err error) {
-	h.turn.GetLogger().Error("stream_error", "error", err.Error())
+	if errors.Is(err, context.Canceled) {
+		loggerFor(h.turn).Info("stream_canceled")
+		return
+	}
+	loggerFor(h.turn).Error("stream_error", "error", err.Error())
 	// Context limits that survive compaction are reported plainly, not as faults.
 	var limit *llm.ContextLimitError
 	if errors.As(err, &limit) {
@@ -255,7 +365,7 @@ func (h *callbackHandler) onError(err error) {
 		}
 		return
 	}
-	h.framer.Write(fmt.Sprintf("Error: %v", err))
+	h.framer.Write("Error: " + SanitizeError(err))
 }
 
 // CreateAgent builds an agent over the caller-owned registry. Polly's builtins are installed only with an artifact store.
@@ -267,27 +377,60 @@ func CreateAgent(client llm.LLM, registry *tools.ToolRegistry, config llm.AgentC
 }
 
 // offeredRegistry narrows registry to the offered tools, since the agent runs by registry, not request.
+// Whenever a turn has restrictions (Silent, explicit denied tools, or withheld tools), it returns
+// a snapshot-isolated derived registry so concurrent /tools add cannot bypass turn-level restrictions.
 // release closes only the derived view.
-func offeredRegistry(registry *tools.ToolRegistry, offered []tools.Tool) (*tools.ToolRegistry, func()) {
+func offeredRegistry(registry *tools.ToolRegistry, offered []tools.Tool, denied []string, restricted bool) (*tools.ToolRegistry, func()) {
 	nothing := func() {}
 	if registry == nil {
 		return nil, nothing
 	}
 
-	present := make(map[string]bool, len(offered))
-	for _, tool := range offered {
-		present[tool.GetName()] = true
-	}
-	var withheld []string
-	for _, tool := range registry.All() {
-		if !present[tool.GetName()] {
-			withheld = append(withheld, tool.GetName())
+	deniedSet := make(map[string]bool, len(denied))
+	for _, name := range denied {
+		if name != "" {
+			deniedSet[name] = true
 		}
 	}
-	if len(withheld) == 0 {
+
+	present := make(map[string]bool, len(offered))
+	allowed := make([]string, 0, len(offered))
+	for _, tool := range offered {
+		name := tool.GetName()
+		if deniedSet[name] || present[name] {
+			continue
+		}
+		present[name] = true
+		allowed = append(allowed, name)
+	}
+
+	var withheld []string
+	for _, tool := range registry.All() {
+		name := tool.GetName()
+		if !present[name] {
+			withheld = append(withheld, name)
+		}
+	}
+
+	if !restricted && len(deniedSet) == 0 && len(withheld) == 0 {
 		return registry, nothing
 	}
 
-	derived := registry.Derive(tools.DenyTools(withheld...))
+	var opts []tools.DeriveOption
+	if len(allowed) == 0 {
+		opts = append(opts, tools.DenyTools("*"))
+	} else {
+		opts = append(opts, tools.AllowTools(allowed...))
+		denyPatterns := make([]string, 0, len(deniedSet)+len(withheld))
+		for name := range deniedSet {
+			denyPatterns = append(denyPatterns, name)
+		}
+		denyPatterns = append(denyPatterns, withheld...)
+		if len(denyPatterns) > 0 {
+			opts = append(opts, tools.DenyTools(denyPatterns...))
+		}
+	}
+
+	derived := registry.Derive(opts...)
 	return derived, func() { derived.Close() }
 }

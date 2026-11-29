@@ -77,13 +77,13 @@ func NewCompletionRequest(config *config.Configuration, history []messages.ChatM
 
 // Complete appends msg and streams the reply. Callers must drain the stream so the turn is saved.
 func Complete(turn *core.Turn, msg string) core.CompletionStream {
-	return complete(turn, msg)
+	return complete(turn, msg, false)
 }
 
-// CompleteWithoutDelegating is Complete without the spawn tool, for turns nobody asked for
-// (child reports, unprompted replies).
+// CompleteWithoutDelegating is Complete without the spawn tool or channel-write
+// tools, for turns nobody interactively requested (child reports, passive URL/op/join turns).
 func CompleteWithoutDelegating(turn *core.Turn, msg string) core.CompletionStream {
-	return complete(turn, msg, subagent.ToolName)
+	return complete(turn, msg, true, subagent.ToolName)
 }
 
 // Drain replies with every chunk and reports whether the run succeeded with a nonempty reply.
@@ -96,22 +96,37 @@ func Drain(stream core.CompletionStream, reply func(string)) bool {
 	return <-stream.Done == nil && answered
 }
 
-func complete(turn *core.Turn, msg string, without ...string) core.CompletionStream {
+func complete(turn *core.Turn, msg string, denyChannelWrites bool, without ...string) core.CompletionStream {
 	cfg := turn.GetConfig()
 	history := turn.Conversation.Messages()
+	denyChannelWrites = denyChannelWrites || turn.Silent
 
 	denied := make(map[string]bool, len(without))
-	for _, name := range without {
+	deniedList := make([]string, 0, len(without))
+	addDenied := func(name string) {
+		if name == "" || denied[name] {
+			return
+		}
 		denied[name] = true
+		deniedList = append(deniedList, name)
+	}
+	for _, name := range without {
+		addDenied(name)
 	}
 
 	var allTools []tools.Tool
 	if registry := turn.GetSystem().GetToolRegistry(); registry != nil {
+		if denyChannelWrites {
+			for _, name := range core.ChannelWriteTools(registry) {
+				addDenied(name)
+			}
+		}
 		for _, tool := range registry.All() {
 			if denied[tool.GetName()] {
 				continue
 			}
-			if turn.Silent && core.IsChannelWriteTool(tool) {
+			if denyChannelWrites && core.IsChannelWriteTool(tool) {
+				addDenied(tool.GetName())
 				continue
 			}
 			allTools = append(allTools, tool)
@@ -126,15 +141,11 @@ func complete(turn *core.Turn, msg string, without ...string) core.CompletionStr
 	}, share)
 	if err != nil {
 		// Send it unbounded; it may still fit.
-		turn.GetLogger().Error("message_bound_failed", "error", err)
+		loggerFor(turn).Error("message_bound_failed", "error", err)
 	}
-	truncated := msg
-	if len(truncated) > 100 {
-		truncated = truncated[:100] + "..."
-	}
-	turn.GetLogger().Info("message_received", "message", truncated)
+	loggerFor(turn).Info("message_received", "message", truncatePreview(msg, 100))
 	if err := turn.Conversation.Append([]messages.ChatMessage{cmsg}); err != nil {
-		turn.GetLogger().Error("conversation_append_failed", "error", err)
+		loggerFor(turn).Error("conversation_append_failed", "error", err)
 	}
 
 	// Prompt is rebuilt per request, not stored, so /set prompt applies at once.
@@ -145,5 +156,10 @@ func complete(turn *core.Turn, msg string, without ...string) core.CompletionStr
 	request = append(request, history...)
 	request = append(request, cmsg)
 
-	return turn.GetSystem().GetLLM().ChatCompletionStream(turn, NewCompletionRequest(cfg, request, budget, allTools))
+	req := NewCompletionRequest(cfg, request, budget, allTools)
+	restricted := denyChannelWrites || len(deniedList) > 0
+	if pollyLLM, ok := turn.GetSystem().GetLLM().(*PollyLLM); ok {
+		return pollyLLM.chatCompletionStream(turn, req, cfg, deniedList, restricted)
+	}
+	return turn.GetSystem().GetLLM().ChatCompletionStream(turn, req)
 }

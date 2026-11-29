@@ -2,6 +2,7 @@
 package subagents
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,18 +12,24 @@ import (
 	"pkdindustries/soulshack/internal/core"
 )
 
+type runningAgent struct {
+	info     core.AgentInfo
+	cancel   context.CancelFunc
+	canceled bool
+}
+
 // Tracker holds the process-wide set of running children.
 type Tracker struct {
 	mu      sync.Mutex
 	next    uint64
-	running map[uint64]core.AgentInfo
+	running map[uint64]*runningAgent
 }
 
 var _ core.Agents = (*Tracker)(nil)
 
 // NewTracker returns an empty Tracker.
 func NewTracker() *Tracker {
-	return &Tracker{running: make(map[uint64]core.AgentInfo)}
+	return &Tracker{running: make(map[uint64]*runningAgent)}
 }
 
 // List returns the running children, oldest first.
@@ -31,15 +38,57 @@ func (t *Tracker) List() []core.AgentInfo {
 	defer t.mu.Unlock()
 
 	agents := make([]core.AgentInfo, 0, len(t.running))
-	for _, info := range t.running {
-		agents = append(agents, info)
+	for _, entry := range t.running {
+		agents = append(agents, entry.info)
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Started.Before(agents[j].Started) })
 	return agents
 }
 
-// admit atomically checks the caps and records a child. Caps <= 0 are unlimited.
-func (t *Tracker) admit(info core.AgentInfo, max, maxPerChat int) (uint64, error) {
+// CancelSession cancels all active subagents belonging to session (e.g. on /clear)
+// and returns the number of subagents canceled.
+func (t *Tracker) CancelSession(session string) int {
+	t.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, entry := range t.running {
+		if entry.info.Conversation == session && !entry.canceled {
+			entry.canceled = true
+			if entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
+			}
+		}
+	}
+	t.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return len(cancels)
+}
+
+// CancelAll cancels every active subagent across all sessions and returns
+// the number of subagents canceled.
+func (t *Tracker) CancelAll() int {
+	t.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, entry := range t.running {
+		if !entry.canceled {
+			entry.canceled = true
+			if entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
+			}
+		}
+	}
+	t.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return len(cancels)
+}
+
+// admit atomically checks the caps and records a child with its cancel func. Caps <= 0 are unlimited.
+func (t *Tracker) admit(info core.AgentInfo, max, maxPerChat int, cancel context.CancelFunc) (uint64, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -49,7 +98,7 @@ func (t *Tracker) admit(info core.AgentInfo, max, maxPerChat int) (uint64, error
 	if maxPerChat > 0 {
 		running := 0
 		for _, other := range t.running {
-			if other.Conversation == info.Conversation {
+			if other.info.Conversation == info.Conversation {
 				running++
 			}
 		}
@@ -60,7 +109,7 @@ func (t *Tracker) admit(info core.AgentInfo, max, maxPerChat int) (uint64, error
 
 	id := t.next
 	t.next++
-	t.running[id] = info
+	t.running[id] = &runningAgent{info: info, cancel: cancel}
 	return id, nil
 }
 
