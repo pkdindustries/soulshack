@@ -12,12 +12,17 @@ func TestCheckAddressed(t *testing.T) {
 		{"exact with colon", "bot: hello", "bot", true},
 		{"exact with space", "bot hello", "bot", true},
 		{"exact with comma", "bot, hello", "bot", true},
+		{"colon no space", "bot:hi", "bot", true},
+		{"comma no space", "bot,hi", "bot", true},
+		{"colon command no space", "bot:/help", "bot", true},
+		{"case insensitive", "Bot: hello", "bot", true},
+		{"case insensitive no space", "BOT:hi", "bot", true},
+		{"rfc1459 case folding", "soul{bot}: hi", "soul[bot]", true},
 		{"nick prefix matches longer word", "botter hello", "bot", false},
 		{"nick in middle", "hello bot", "bot", false},
 		{"nick at end", "hello bot", "bot", false},
 		{"empty message", "", "bot", false},
-		{"empty nick", "bot: hello", "", true}, // HasPrefix with empty prefix is always true
-		{"case sensitive", "Bot: hello", "bot", false},
+		{"empty nick", "bot: hello", "", false},
 		{"just nick", "bot", "bot", true},
 	}
 
@@ -31,12 +36,43 @@ func TestCheckAddressed(t *testing.T) {
 	}
 }
 
-func TestCheckAdmin_EmptyList(t *testing.T) {
-	// WARNING: Empty admin list means everyone is admin!
-	// This test documents this security-relevant behavior.
-	got := CheckAdmin("anyone!user@host.com", []string{})
-	if !got {
-		t.Error("CheckAdmin with empty list should return true (everyone is admin)")
+func TestStripAddressed(t *testing.T) {
+	tests := []struct {
+		name        string
+		message     string
+		nick        string
+		caseMapping string
+		wantRest    string
+		wantOK      bool
+	}{
+		{"colon with space", "bot: hello world", "bot", "rfc1459", "hello world", true},
+		{"colon without space", "bot:hi", "bot", "rfc1459", "hi", true},
+		{"command without space", "Bot:/stats", "bot", "rfc1459", "/stats", true},
+		{"comma without space", "bot,hey there", "bot", "rfc1459", "hey there", true},
+		{"just nick", "bot", "bot", "rfc1459", "", true},
+		{"nick with trailing colon", "bot:   ", "bot", "rfc1459", "", true},
+		{"rfc1459 brackets match", "soul{bot}:ping", "soul[bot]", "rfc1459", "ping", true},
+		{"ascii brackets distinct", "soul{bot}:ping", "soul[bot]", "ascii", "", false},
+		{"prefix mismatch", "botter: hi", "bot", "rfc1459", "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rest, ok := StripAddressed(tt.message, tt.nick, tt.caseMapping)
+			if ok != tt.wantOK || rest != tt.wantRest {
+				t.Errorf("StripAddressed(%q, %q, %q) = (%q, %v), want (%q, %v)",
+					tt.message, tt.nick, tt.caseMapping, rest, ok, tt.wantRest, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestCheckAdmin_EmptyListFailsClosed(t *testing.T) {
+	if CheckAdmin("anyone!user@host.com", []string{}) {
+		t.Error("CheckAdmin with empty list must fail closed (return false)")
+	}
+	if CheckAdmin("anyone!user@host.com", nil) {
+		t.Error("CheckAdmin with nil list must fail closed (return false)")
 	}
 }
 
@@ -101,9 +137,13 @@ func TestCheckPrivate(t *testing.T) {
 		{"#channel", false},
 		{"#test", false},
 		{"##double", false},
+		{"&local", false},
+		{"+modeless", false},
+		{"!12345chan", false},
+		{"#bad space", true},
 		{"nickname", true},
 		{"user123", true},
-		{"", true}, // Empty is technically not a channel
+		{"", true},
 	}
 
 	for _, tt := range tests {
@@ -114,87 +154,6 @@ func TestCheckPrivate(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestValidateHostmask_Valid(t *testing.T) {
-	tests := []struct {
-		name     string
-		hostmask string
-	}{
-		{"basic", "nick!user@host.com"},
-		{"with tilde prefix", "nick!~user@host.com"},
-		{"with hyphen in nick", "nick-name!user@host.com"},
-		{"with underscore in user", "nick!user_name@host.com"},
-		{"with dot in user", "nick!user.name@host.com"},
-		{"ipv4 host", "nick!user@192.168.1.1"},
-		{"ipv6 host", "nick!user@::1"},
-		{"ipv6 full", "nick!user@2001:db8::1"},
-		{"subdomain", "nick!user@sub.domain.example.com"},
-		{"special nick chars", "[nick]!user@host.com"},
-		{"backslash nick", "nick\\name!user@host.com"},
-		{"caret nick", "nick^name!user@host.com"},
-		{"backtick nick", "`nick!user@host.com"},
-		{"pipe nick", "nick|away!user@host.com"},
-		{"curly nick", "{nick}!user@host.com"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateHostmask(tt.hostmask)
-			if err != nil {
-				t.Errorf("ValidateHostmask(%q) = %v, want nil", tt.hostmask, err)
-			}
-		})
-	}
-}
-
-func TestValidateHostmask_Invalid(t *testing.T) {
-	tests := []struct {
-		name     string
-		hostmask string
-		wantErr  string
-	}{
-		{"empty", "", "cannot be empty"},
-		{"no exclamation", "nick@host.com", "must contain '!'"},
-		{"no at sign", "nick!userhost.com", "must contain '@'"},
-		{"wrong order", "nick@user!host.com", "'!' must come before '@'"},
-		{"empty nick", "!user@host.com", "nick cannot be empty"},
-		{"empty user", "nick!@host.com", "user cannot be empty"},
-		{"empty host", "nick!user@", "host cannot be empty"},
-		{"nick starts with digit", "1nick!user@host.com", "invalid nick"},
-		{"nick starts with hyphen", "-nick!user@host.com", "invalid nick"},
-		{"nick with space", "nick name!user@host.com", "invalid nick"},
-		{"user with space", "nick!user name@host.com", "invalid user"},
-		{"invalid host", "nick!user@host..com", "invalid host"},
-		{"host with space", "nick!user@host name.com", "invalid host"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateHostmask(tt.hostmask)
-			if err == nil {
-				t.Errorf("ValidateHostmask(%q) = nil, want error containing %q", tt.hostmask, tt.wantErr)
-				return
-			}
-			if !contains(err.Error(), tt.wantErr) {
-				t.Errorf("ValidateHostmask(%q) error = %q, want error containing %q", tt.hostmask, err.Error(), tt.wantErr)
-			}
-		})
-	}
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(substr) == 0 ||
-		(len(s) > 0 && len(substr) > 0 && findSubstring(s, substr)))
-}
-
-func findSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }
 
 func TestCheckAdmin_Wildcards(t *testing.T) {
@@ -215,6 +174,7 @@ func TestCheckAdmin_Wildcards(t *testing.T) {
 		{"brackets are not a character class", "[alex]!*@*", "a!user@host", false},
 		{"literal dot", "*!*@trusted.example", "alex!user@trustedXexample", false},
 		{"repeated wildcard does not overlap", "a*a!*@*", "a!user@host", false},
+		{"many wildcards linear time", "a*a*a*a*a*a*b!*@*", "aaaaaaaaaaaaaaaaaaaaaa!user@host", false},
 		{"literal cloak", "*!*@user/alex", "alex!~alex@user/alex", true},
 		{"IPv6", "*!*@2001:db8::*", "alex!user@2001:db8::123", true},
 		{"missing identity", "*!*@*", "server.example", false},

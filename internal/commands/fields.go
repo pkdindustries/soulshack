@@ -3,12 +3,10 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
-
-	"github.com/alexschlessinger/pollytool/llm"
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
@@ -16,26 +14,29 @@ import (
 
 type settings = config.Configuration
 
-// configField defines how to get and set a configuration value
+// configField defines how to get and set a configuration value.
 type configField struct {
 	setter func(*config.Configuration, string) error
 	getter func(*config.Configuration) string
 	// apply syncs copies held outside the config; runs under the config lock.
-	apply        func(*config.Configuration, core.System)
-	subagentOnly bool
+	apply         func(*config.Configuration, core.System)
+	subagentOnly  bool
+	secret        bool
+	adminOnlyRead bool
 }
 
 // configFields maps parameter names to their handlers. Setter errors omit the
 // key; /set adds it.
 var configFields = map[string]configField{
 	"addressed":          boolSetting(func(c *settings) *bool { return &c.Bot.Addressed }),
-	"prompt":             stringSetting(func(c *settings) *string { return &c.Bot.Prompt }),
+	"prompt":             adminReadSetting(stringSetting(func(c *settings) *string { return &c.Bot.Prompt })),
 	"model":              stringSetting(func(c *settings) *string { return &c.Model.Model }),
+	"stream":             boolSetting(func(c *settings) *bool { return &c.Model.Stream }),
 	"maxtokens":          intSetting(func(c *settings) *int { return &c.Model.MaxTokens }, 1),
-	"temperature":        floatSetting(func(c *settings) *float32 { return &c.Model.Temperature }, atLeast(0)),
-	"top_p":              floatSetting(func(c *settings) *float32 { return &c.Model.TopP }, between(0, 1)),
-	"openaiurl":          stringSetting(func(c *settings) *string { return &c.API.OpenAIURL }),
-	"ollamaurl":          stringSetting(func(c *settings) *string { return &c.API.OllamaURL }),
+	"temperature":        floatSetting(func(c *settings) *float32 { return &c.Model.Temperature }, config.ValidateTemperature),
+	"top_p":              floatSetting(func(c *settings) *float32 { return &c.Model.TopP }, config.ValidateTopP),
+	"openaiurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OpenAIURL })),
+	"ollamaurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OllamaURL })),
 	"ollamakey":          secretSetting(func(c *settings) *string { return &c.API.OllamaKey }),
 	"openaikey":          secretSetting(func(c *settings) *string { return &c.API.OpenAIKey }),
 	"anthropickey":       secretSetting(func(c *settings) *string { return &c.API.AnthropicKey }),
@@ -43,25 +44,25 @@ var configFields = map[string]configField{
 	"deepseekkey":        secretSetting(func(c *settings) *string { return &c.API.DeepSeekKey }),
 	"openrouterkey":      secretSetting(func(c *settings) *string { return &c.API.OpenRouterKey }),
 	"huggingfacekey":     secretSetting(func(c *settings) *string { return &c.API.HuggingFaceKey }),
-	"thinkingeffort":     checkedStringSetting(func(c *settings) *string { return &c.Model.ThinkingEffort }, checkThinkingEffort),
+	"thinkingeffort":     checkedStringSetting(func(c *settings) *string { return &c.Model.ThinkingEffort }, config.ValidateThinkingEffort),
 	"showthinkingaction": boolSetting(func(c *settings) *bool { return &c.Bot.ShowThinkingAction }),
 	"showtoolactions":    boolSetting(func(c *settings) *bool { return &c.Bot.ShowToolActions }),
-	"apitimeout":         durationSetting(func(c *settings) *time.Duration { return &c.API.Timeout }, true),
-	"chunkmax":           intSetting(func(c *settings) *int { return &c.Session.ChunkMax }, 0),
+	"apitimeout":         checkedDurationSetting(func(c *settings) *time.Duration { return &c.API.Timeout }, config.ValidateAPITimeout),
+	"chunkmax":           checkedIntSetting(func(c *settings) *int { return &c.Session.ChunkMax }, config.ValidateChunkMax),
 	"urlwatcher":         boolSetting(func(c *settings) *bool { return &c.Bot.URLWatcher }),
 	"urlwatchersilent":   boolSetting(func(c *settings) *bool { return &c.Bot.URLWatcherSilent }),
 	"opwatcher":          boolSetting(func(c *settings) *bool { return &c.Bot.OpWatcher }),
 
 	// Read per spawn; whether the tool exists is fixed at startup.
 	"subagentmodel":      subagentSetting(stringSetting(func(c *settings) *string { return &c.Bot.SubagentModel })),
-	"subagenttimeout":    subagentSetting(durationSetting(func(c *settings) *time.Duration { return &c.Bot.SubagentTimeout }, true)),
-	"subagentmax":        subagentSetting(intSetting(func(c *settings) *int { return &c.Bot.SubagentMax }, 0)),
-	"subagentmaxperchat": subagentSetting(intSetting(func(c *settings) *int { return &c.Bot.SubagentMaxPerChat }, 0)),
+	"subagenttimeout":    subagentSetting(checkedDurationSetting(func(c *settings) *time.Duration { return &c.Bot.SubagentTimeout }, config.ValidateSubagentTimeout)),
+	"subagentmax":        subagentSetting(checkedIntSetting(func(c *settings) *int { return &c.Bot.SubagentMax }, config.ValidateSubagentMax)),
+	"subagentmaxperchat": subagentSetting(checkedIntSetting(func(c *settings) *int { return &c.Bot.SubagentMaxPerChat }, config.ValidateSubagentMaxPerChat)),
 
 	// Also held by the conversations.
-	"maxcontext": withApply(intSetting(func(c *settings) *int { return &c.Session.MaxContext }, 0),
+	"maxcontext": withApply(checkedIntSetting(func(c *settings) *int { return &c.Session.MaxContext }, config.ValidateMaxContext),
 		func(c *config.Configuration, sys core.System) { sys.GetMemory().SetBudget(c.Session.MaxContext) }),
-	"sessionduration": withApply(durationSetting(func(c *settings) *time.Duration { return &c.Session.TTL }, false),
+	"sessionduration": withApply(checkedDurationSetting(func(c *settings) *time.Duration { return &c.Session.TTL }, config.ValidateSessionDuration),
 		func(c *config.Configuration, sys core.System) { sys.GetMemory().SetTTL(c.Session.TTL) }),
 }
 
@@ -114,10 +115,33 @@ func intSetting(get func(*settings) *int, atLeast ...int) configField {
 	}, strconv.Itoa)
 }
 
+func checkedIntSetting(get func(*settings) *int, check func(int) error) configField {
+	return valueSetting(get, func(v string) (int, error) {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, errInteger
+		}
+		if check != nil {
+			if err := check(parsed); err != nil {
+				return 0, err
+			}
+		}
+		return parsed, nil
+	}, strconv.Itoa)
+}
+
 func floatSetting(get func(*settings) *float32, check func(float64) error) configField {
 	return valueSetting(get, func(v string) (float32, error) {
 		parsed, err := strconv.ParseFloat(v, 32)
 		if err != nil {
+			return 0, errFloat
+		}
+		if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			if check != nil {
+				if err := check(parsed); err != nil {
+					return 0, err
+				}
+			}
 			return 0, errFloat
 		}
 		if check != nil {
@@ -129,35 +153,16 @@ func floatSetting(get func(*settings) *float32, check func(float64) error) confi
 	}, func(f float32) string { return strconv.FormatFloat(float64(f), 'f', 6, 32) })
 }
 
-func atLeast(min float64) func(float64) error {
-	return func(value float64) error {
-		if value < min {
-			return fmt.Errorf("provide a float of at least %g", min)
-		}
-		return nil
-	}
-}
-
-func between(min, max float64) func(float64) error {
-	return func(value float64) error {
-		if value < min || value > max {
-			return fmt.Errorf("provide a float between %g and %g", min, max)
-		}
-		return nil
-	}
-}
-
-func durationSetting(get func(*settings) *time.Duration, positive bool) configField {
+func checkedDurationSetting(get func(*settings) *time.Duration, check func(time.Duration) error) configField {
 	return valueSetting(get, func(v string) (time.Duration, error) {
 		parsed, err := time.ParseDuration(v)
 		if err != nil {
 			return 0, errDuration
 		}
-		if positive && parsed <= 0 {
-			return 0, errors.New("provide a positive duration, such as 10m or 1h")
-		}
-		if !positive && parsed < 0 {
-			return 0, errors.New("provide a non-negative duration, such as 10m or 0")
+		if check != nil {
+			if err := check(parsed); err != nil {
+				return 0, err
+			}
 		}
 		return parsed, nil
 	}, time.Duration.String)
@@ -167,9 +172,16 @@ func stringSetting(get func(*settings) *string) configField {
 	return valueSetting(get, func(v string) (string, error) { return v, nil }, func(s string) string { return s })
 }
 
-// secretSetting masks the value on read.
+func adminReadSetting(field configField) configField {
+	field.adminOnlyRead = true
+	return field
+}
+
+// secretSetting masks the value on read, redacts it from debug logs, and restricts /get to admins.
 func secretSetting(get func(*settings) *string) configField {
 	field := stringSetting(get)
+	field.secret = true
+	field.adminOnlyRead = true
 	field.getter = func(c *config.Configuration) string { return maskAPIKey(*get(c)) }
 	return field
 }
@@ -184,11 +196,6 @@ func checkedStringSetting(get func(*settings) *string, check func(string) error)
 		return nil
 	}
 	return field
-}
-
-func checkThinkingEffort(v string) error {
-	_, err := llm.ParseThinkingEffort(v)
-	return err
 }
 
 func withApply(field configField, apply func(*config.Configuration, core.System)) configField {
@@ -226,13 +233,26 @@ func configKeysFor(sys core.System) []string {
 	return keys
 }
 
-// maskAPIKey returns a masked version of an API key showing only first 4 chars
+func readableConfigKeysFor(sys core.System, isAdmin bool) []string {
+	enabled := subagentsEnabled(sys)
+	keys := make([]string, 0, len(configFields))
+	for key, field := range configFields {
+		if field.subagentOnly && !enabled {
+			continue
+		}
+		if field.adminOnlyRead && !isAdmin {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// maskAPIKey returns a fixed-length redaction without revealing any prefix or length.
 func maskAPIKey(key string) string {
 	if key == "" {
 		return "(not set)"
 	}
-	if len(key) <= 4 {
-		return strings.Repeat("*", len(key))
-	}
-	return key[:4] + strings.Repeat("*", len(key)-4)
+	return "[redacted]"
 }

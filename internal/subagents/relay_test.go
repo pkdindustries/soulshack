@@ -41,16 +41,20 @@ func TestFailedRelayFallsBackEvenAfterPartialOutput(t *testing.T) {
 func TestFailedPollyRelayDeliversChildReport(t *testing.T) {
 	for _, failure := range []string{"provider", "context limit", "canceled"} {
 		t.Run(failure, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				fmt.Fprint(w, `{"error":{"message":"relay rejected","type":"invalid_request_error","code":"invalid_request"}}`)
-			}))
-			defer server.Close()
+			var serverURL string
+			if failure == "provider" {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":{"message":"relay rejected","type":"invalid_request_error","code":"invalid_request"}}`)
+				}))
+				defer server.Close()
+				serverURL = server.URL
+			}
 			sys := mocktest.NewMockSystem(t)
 			mocktest.SetConfig(t, sys, func(c *config.Configuration) {
 				c.Model.Model = "openai/test"
-				c.API.OpenAIURL = server.URL
+				c.API.OpenAIURL = serverURL
 				c.API.OpenAIKey = "test"
 				c.API.Timeout = time.Second
 				if failure == "context limit" {
@@ -70,17 +74,22 @@ func TestFailedPollyRelayDeliversChildReport(t *testing.T) {
 			}
 			deliver(ctx, core.SubagentSpec{Label: "lookup", Config: sys.GetConfig()}, "the successful child report")
 			replies := ctx.AllReplies()
+			if failure == "canceled" {
+				// Parent shutdown cancellation aborts cleanly without writing to IRC.
+				if len(replies) != 0 {
+					t.Fatalf("shutdown-canceled delivery still wrote to IRC: %q", replies)
+				}
+				return
+			}
 			if len(replies) == 0 || replies[len(replies)-1] != "[lookup] the successful child report" {
 				t.Fatalf("report was not delivered: %q", replies)
 			}
-			if failure != "canceled" {
-				prefix := "Error:"
-				if failure == "context limit" {
-					prefix = "Stopped:"
-				}
-				if !strings.HasPrefix(replies[0], prefix) {
-					t.Fatalf("expected %s notice before fallback, got %q", prefix, replies)
-				}
+			prefix := "Error:"
+			if failure == "context limit" {
+				prefix = "Stopped:"
+			}
+			if !strings.HasPrefix(replies[0], prefix) {
+				t.Fatalf("expected %s notice before fallback, got %q", prefix, replies)
 			}
 		})
 	}
@@ -95,8 +104,17 @@ func (c *chunkingContext) NewChunkWriter(output chan<- string) core.ChunkWriter 
 	return irc.NewChunker(output, c.limit)
 }
 
+func (c *chunkingContext) WithoutAdmin() core.ChatContextInterface {
+	return &chunkingContext{ChatContextInterface: c.ChatContextInterface.WithoutAdmin(), limit: c.limit}
+}
+
 func (c *chunkingContext) Background(timeout time.Duration) (core.ChatContextInterface, context.CancelFunc) {
 	bg, cancel := c.ChatContextInterface.Background(timeout)
+	return &chunkingContext{ChatContextInterface: bg, limit: c.limit}, cancel
+}
+
+func (c *chunkingContext) UnprivilegedBackground(timeout time.Duration) (core.ChatContextInterface, context.CancelFunc) {
+	bg, cancel := c.ChatContextInterface.UnprivilegedBackground(timeout)
 	return &chunkingContext{ChatContextInterface: bg, limit: c.limit}, cancel
 }
 

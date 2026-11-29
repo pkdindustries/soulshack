@@ -75,12 +75,29 @@ func TestHelpCommand_HidesAdminOnlyForNonAdmin(t *testing.T) {
 	}
 }
 
+func TestHelpCommand_SortedDeterministically(t *testing.T) {
+	registry := NewRegistry()
+	for _, name := range []string{"/zebra", "/alpha", "/middle", "/beta"} {
+		registry.Register(&testCommand{name: name, adminOnly: false})
+	}
+	helpCmd := NewHelpCommand(registry)
+
+	const want = "Supported commands: /alpha, /beta, /middle, /zebra"
+	for range 10 {
+		ctx := mocktest.NewMockContext().WithAdmin(true).WithArgs("/help")
+		helpCmd.Execute(ctx)
+		if got := ctx.LastReply(); got != want {
+			t.Fatalf("help output = %q, want %q", got, want)
+		}
+	}
+}
+
 // testCommand is a simple command for testing
 type testCommand struct {
 	name      string
 	adminOnly bool
 }
 
-func (c *testCommand) Name() string            { return c.name }
-func (c *testCommand) AdminOnly() bool         { return c.adminOnly }
+func (c *testCommand) Name() string                          { return c.name }
+func (c *testCommand) AdminOnly() bool                       { return c.adminOnly }
 func (c *testCommand) Execute(ctx core.ChatContextInterface) {}

@@ -152,3 +152,187 @@ func TestPublicOpsDoNotAllowOtherAdminTools(t *testing.T) {
 		t.Fatalf("expected admin restriction, got %q, %v", result, err)
 	}
 }
+
+type actionRecordingContext struct {
+	*mocktest.MockChatContext
+	sentActions [][2]string
+	target      string
+}
+
+func (c *actionRecordingContext) SendAction(target, message string) {
+	c.sentActions = append(c.sentActions, [2]string{target, message})
+}
+
+func (c *actionRecordingContext) GetTarget() string {
+	return c.target
+}
+
+func TestIrcAction_TargetsOriginatingConversationNeverHardcodedChannel(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Server.Channel = "#secret-channel"
+
+	// PM caller must NOT be able to spoof an action into cfg.Server.Channel.
+	pmChat := &actionRecordingContext{
+		MockChatContext: mocktest.NewMockContext().WithConfig(cfg).WithPrivate(true).WithSource("outsider"),
+		target:          "outsider",
+	}
+	res, err := newIrcActionTool().Execute(core.WithChat(pmChat, pmChat), map[string]any{"message": "spoofed"})
+	if err != nil {
+		t.Fatalf("irc__action error: %v", err)
+	}
+	if res != "* spoofed" {
+		t.Fatalf("irc__action result = %q, want %q", res, "* spoofed")
+	}
+	if len(pmChat.sentActions) != 0 {
+		t.Fatalf("PM irc__action unexpectedly called SendAction to %v", pmChat.sentActions)
+	}
+	if actions := pmChat.AllActions(); len(actions) != 1 || actions[0] != "spoofed" {
+		t.Fatalf("PM irc__action did not use ReplyAction: %v", actions)
+	}
+
+	// Empty message is rejected.
+	if _, err := newIrcActionTool().Execute(core.WithChat(pmChat, pmChat), map[string]any{"message": "   "}); err == nil {
+		t.Fatal("expected empty irc__action message to fail")
+	}
+}
+
+func TestIrcQueryTools_PMInformationLeakProtection(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Server.Channel = "#private"
+	cfg.Bot.Admins = []string{"boss!admin@trusted.example"}
+
+	setupChat := func(private, admin bool, source string) *mocktest.MockChatContext {
+		chat := mocktest.NewMockContext().WithConfig(cfg).WithPrivate(private).WithAdmin(admin).WithSource(source)
+		chat.SetChannel("#private", &core.ChannelInfo{Name: "#private", Modes: "+ntk secret"})
+		chat.SetChannelUsers("#private", []core.ChannelUser{
+			{Nick: "soulshack", IsOp: true},
+			{Nick: "Member[1]", IsVoice: true},
+		})
+		chat.SetUser("Member[1]", &core.UserInfo{
+			Nick:     "Member[1]",
+			Ident:    "mem",
+			Host:     "hidden.host",
+			Channels: []string{"#private"},
+		})
+		return chat
+	}
+
+	queryTools := []struct {
+		name string
+		tool tools.Tool
+		args map[string]any
+		leak string
+	}{
+		{"irc__names", newIrcNamesTool(), map[string]any{}, "Member[1]"},
+		{"irc__mode_query", newIrcModeQueryTool(), map[string]any{}, "+ntk secret"},
+		{"irc__whois", newIrcWhoisTool(), map[string]any{"nick": "Member[1]"}, "hidden.host"},
+	}
+
+	for _, qt := range queryTools {
+		t.Run(qt.name+"/pm_outsider_denied", func(t *testing.T) {
+			chat := setupChat(true, false, "stranger")
+			got, err := qt.tool.Execute(core.WithChat(chat, chat), qt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got, "not authorized") {
+				t.Fatalf("expected denial for PM outsider, got %q", got)
+			}
+			if strings.Contains(got, qt.leak) {
+				t.Fatalf("leaked sensitive channel info %q to PM outsider: %q", qt.leak, got)
+			}
+		})
+
+		t.Run(qt.name+"/pm_channel_member_allowed_case_folded", func(t *testing.T) {
+			// RFC1459 folded nick matches Member[1].
+			chat := setupChat(true, false, "member{1}")
+			got, err := qt.tool.Execute(core.WithChat(chat, chat), qt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got, qt.leak) {
+				t.Fatalf("expected channel member to query %s, got %q", qt.name, got)
+			}
+		})
+
+		t.Run(qt.name+"/pm_admin_allowed", func(t *testing.T) {
+			chat := setupChat(true, true, "boss")
+			got, err := qt.tool.Execute(core.WithChat(chat, chat), qt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got, qt.leak) {
+				t.Fatalf("expected admin to query %s from PM, got %q", qt.name, got)
+			}
+		})
+
+		t.Run(qt.name+"/channel_turn_allowed", func(t *testing.T) {
+			chat := setupChat(false, false, "anyone")
+			got, err := qt.tool.Execute(core.WithChat(chat, chat), qt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got, qt.leak) {
+				t.Fatalf("expected channel turn to query %s, got %q", qt.name, got)
+			}
+		})
+	}
+}
+
+type banRecordingContext struct {
+	*mocktest.MockChatContext
+	bans   [][2]string
+	target string
+}
+
+func (c *banRecordingContext) Ban(channel, target string) bool {
+	c.bans = append(c.bans, [2]string{channel, target})
+	return true
+}
+
+func (c *banRecordingContext) GetTarget() string { return c.target }
+
+func TestIrcBan_ValidationAndActiveChannel(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Server.Channel = "#default"
+	cfg.Bot.Admins = []string{"owner!u@h"}
+
+	badTargets := []string{"", "   ", "*", "???", "*!*@*", "*!*@*.*", "*!~*@*", "?*!*@*", "a b", "bad\ntarget"}
+	for _, target := range badTargets {
+		t.Run("reject/"+target, func(t *testing.T) {
+			chat := &banRecordingContext{
+				MockChatContext: mocktest.NewMockContext().WithConfig(cfg).WithAdmin(true),
+				target:          "#active",
+			}
+			chat.SetChannelUsers("#active", []core.ChannelUser{{Nick: "SOULSHACK", IsOp: true}})
+			_, err := newIrcBanTool().Execute(core.WithChat(chat, chat), map[string]any{"target": target, "ban": true})
+			if err == nil {
+				t.Fatalf("expected irc__ban to reject %q, but it succeeded", target)
+			}
+			if len(chat.bans) != 0 {
+				t.Fatalf("rejected ban target still issued Ban: %v", chat.bans)
+			}
+		})
+	}
+
+	t.Run("accept_nick_and_use_active_channel_with_folded_op_check", func(t *testing.T) {
+		chat := &banRecordingContext{
+			MockChatContext: mocktest.NewMockContext().WithConfig(cfg).WithAdmin(true),
+			target:          "#active",
+		}
+		chat.SetBotNick("Soul[Bot]")
+		chat.SetChannelUsers("#active", []core.ChannelUser{{Nick: "soul{bot}", IsOp: true}})
+		chat.SetUser("troll", &core.UserInfo{Nick: "troll", Ident: "bad", Host: "evil.example"})
+
+		res, err := newIrcBanTool().Execute(core.WithChat(chat, chat), map[string]any{"target": "troll", "ban": true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res != "Banned *!bad@evil.example" {
+			t.Fatalf("result = %q, want %q", res, "Banned *!bad@evil.example")
+		}
+		if len(chat.bans) != 1 || chat.bans[0][0] != "#active" || chat.bans[0][1] != "*!bad@evil.example" {
+			t.Fatalf("unexpected bans: %v", chat.bans)
+		}
+	})
+}

@@ -277,3 +277,155 @@ func TestWithoutAdminAndUnprivilegedBackgroundStripAdmin(t *testing.T) {
 		t.Fatal("Background derived from WithoutAdmin regained admin privileges")
 	}
 }
+
+func TestChatContext_PinnedConfigSnapshot(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "initial-model"
+	})
+
+	ctx := newEventContext(t, sys, &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"#test", "hello"},
+	})
+
+	// Mutate live system config mid-turn.
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "updated-model"
+	})
+
+	// Existing turn still sees its pinned snapshot.
+	if got := ctx.GetConfig().Model.Model; got != "initial-model" {
+		t.Fatalf("existing turn config changed mid-turn: got %q, want %q", got, "initial-model")
+	}
+
+	// Explicit refresh or a new turn sees the updated config.
+	if got := ctx.(*irc.ChatContext).RefreshConfig().Model.Model; got != "updated-model" {
+		t.Fatalf("RefreshConfig() = %q, want %q", got, "updated-model")
+	}
+	nextTurn := newEventContext(t, sys, &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"#test", "hello"},
+	})
+	if got := nextTurn.GetConfig().Model.Model; got != "updated-model" {
+		t.Fatalf("new turn config = %q, want %q", got, "updated-model")
+	}
+}
+
+func TestChatContext_DeepCopiesEventAndArgs(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	origParams := []string{"#test", "testbot: hello world"}
+	origEvent := &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice", Ident: "user", Host: "host"},
+		Params:  origParams,
+	}
+
+	chat := newEventContext(t, sys, origEvent)
+	bg, release := chat.Background(time.Minute)
+	defer release()
+
+	// Mutate caller's original event and slice after construction.
+	origParams[0] = "#evil"
+	origParams[1] = "mutated"
+	origEvent.Source.Name = "mallory"
+
+	if chat.GetSource() != "alice" {
+		t.Fatalf("caller event mutation affected chat source: %q", chat.GetSource())
+	}
+	if bg.GetSource() != "alice" {
+		t.Fatalf("caller event mutation affected background source: %q", bg.GetSource())
+	}
+	if target := chat.(*irc.ChatContext).GetTarget(); target != "#test" {
+		t.Fatalf("caller event mutation affected chat target: %q", target)
+	}
+	if target := bg.(*irc.ChatContext).GetTarget(); target != "#test" {
+		t.Fatalf("caller event mutation affected background target: %q", target)
+	}
+
+	// Mutating returned GetArgs slice must not affect the context.
+	args := chat.GetArgs()
+	args[0] = "tampered"
+	if got := chat.GetArgs()[0]; got != "hello" {
+		t.Fatalf("mutating GetArgs() modified internal args: %q", got)
+	}
+}
+
+func TestChatContext_AddressedNoSpaceAndCaseInsensitive(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	for _, tc := range []struct {
+		name    string
+		message string
+		wantCmd string
+		wantArg []string
+	}{
+		{"colon no space", "testbot:hi", "hi", []string{"hi"}},
+		{"command no space", "TestBot:/help", "/help", []string{"/help"}},
+		{"comma no space", "TESTBOT,one two", "one", []string{"one", "two"}},
+		{"just nick", "testbot", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newEventContext(t, sys, &girc.Event{
+				Command: girc.PRIVMSG,
+				Source:  &girc.Source{Name: "alice"},
+				Params:  []string{"#test", tc.message},
+			})
+			if !ctx.IsAddressed() {
+				t.Fatalf("IsAddressed(%q) = false, want true", tc.message)
+			}
+			if got := ctx.GetCommand(); got != tc.wantCmd {
+				t.Fatalf("GetCommand(%q) = %q, want %q", tc.message, got, tc.wantCmd)
+			}
+			args := ctx.GetArgs()
+			if len(args) != len(tc.wantArg) {
+				t.Fatalf("GetArgs(%q) = %v, want %v", tc.message, args, tc.wantArg)
+			}
+			for i := range tc.wantArg {
+				if args[i] != tc.wantArg[i] {
+					t.Errorf("args[%d] = %q, want %q", i, args[i], tc.wantArg[i])
+				}
+			}
+		})
+	}
+}
+
+func TestChatContext_SafeEmptyEventAndFailClosedAdmin(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	// Empty admins must fail closed.
+	ctx := newEventContext(t, sys, &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice", Ident: "u", Host: "h"},
+		Params:  []string{"#test", ""},
+	})
+	if ctx.IsAdmin() {
+		t.Fatal("IsAdmin() must be false when admin list is empty")
+	}
+	if cmd := ctx.GetCommand(); cmd != "" {
+		t.Fatalf("GetCommand() on empty message = %q, want empty", cmd)
+	}
+
+	// Empty Params must not panic on ReplyAction, IsPrivate, or GetTarget.
+	empty := newEventContext(t, sys, &girc.Event{Command: girc.CONNECTED})
+	if empty.IsPrivate() {
+		t.Fatal("CONNECTED event should not be private")
+	}
+	if empty.GetCommand() != "" {
+		t.Fatal("empty event command should be empty")
+	}
+	empty.ReplyAction("no panic")
+
+	// PM GetTarget returns sender nick; channel GetTarget returns channel name.
+	pm := newEventContext(t, sys, &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"testbot", "hi"},
+	})
+	if got := pm.(*irc.ChatContext).GetTarget(); got != "alice" {
+		t.Fatalf("PM GetTarget() = %q, want alice", got)
+	}
+	if !pm.IsPrivate() {
+		t.Fatal("PM IsPrivate() = false, want true")
+	}
+}

@@ -1,13 +1,11 @@
 package irc
 
 import (
-	"errors"
-	"net"
-	"regexp"
 	"strings"
-	"unicode"
 
 	"github.com/lrstanley/girc"
+
+	"pkdindustries/soulshack/internal/config"
 )
 
 // FoldNick normalizes an IRC nickname using the server's CASEMAPPING.
@@ -22,144 +20,104 @@ func FoldNick(nick, caseMapping string) string {
 	}
 }
 
-// CheckAddressed returns true if message starts with botNick followed by a separator or end of string.
-func CheckAddressed(message, botNick string) bool {
-	// If botNick is empty, it matches everything (legacy behavior from HasPrefix)
-	if botNick == "" {
-		return true
+// StripAddressed checks whether message starts with botNick (compared using
+// FoldNick under caseMapping) followed by end-of-string or a separator
+// (space, tab, ':', or ','). When addressed, it returns the remaining trimmed
+// text after the nick/separator and true.
+func StripAddressed(message, botNick, caseMapping string) (string, bool) {
+	if botNick == "" || len(message) < len(botNick) {
+		return "", false
 	}
-	if !strings.HasPrefix(message, botNick) {
-		return false
+	if FoldNick(message[:len(botNick)], caseMapping) != FoldNick(botNick, caseMapping) {
+		return "", false
 	}
 	if len(message) == len(botNick) {
-		return true
+		return "", true
 	}
-	// Check that the next character is a separator
 	next := message[len(botNick)]
-	return next == ' ' || next == ':' || next == ','
+	switch next {
+	case ' ', '\t', ':', ',':
+		return strings.TrimSpace(message[len(botNick)+1:]), true
+	default:
+		return "", false
+	}
+}
+
+// CheckAddressed returns true if message starts with botNick (case-insensitive
+// RFC1459 folding) followed by a separator or end of string.
+func CheckAddressed(message, botNick string) bool {
+	_, ok := StripAddressed(message, botNick, "rfc1459")
+	return ok
 }
 
 // CheckAdmin matches a hostmask against case-insensitive admin masks.
-// Only * and ? are wildcards.
-// WARNING: Returns true if adminList is empty (legacy behavior - everyone is admin).
+// Only * and ? are wildcards, and neither crosses '!' or '@'.
+// Fails closed: returns false when adminList is empty.
 func CheckAdmin(hostmask string, adminList []string) bool {
 	if len(adminList) == 0 {
-		return true
+		return false
 	}
 	if ValidateAdminMask(hostmask) != nil {
 		return false
 	}
+	nick, user, host := splitHostmask(hostmask)
 	for _, admin := range adminList {
 		if ValidateAdminMask(admin) != nil {
 			continue
 		}
-		pattern := strings.NewReplacer(`\*`, `[^!@]*`, `\?`, `[^!@]`).Replace(regexp.QuoteMeta(admin))
-		matched, _ := regexp.MatchString("(?i)^"+pattern+"$", hostmask)
-		if matched {
+		aNick, aUser, aHost := splitHostmask(admin)
+		if matchWildcard(aNick, nick) && matchWildcard(aUser, user) && matchWildcard(aHost, host) {
 			return true
 		}
 	}
 	return false
 }
 
-// ValidateAdminMask accepts nick!user@host masks, wildcards and cloaks
-// included. Regexp syntax is literal.
-func ValidateAdminMask(mask string) error {
-	if strings.Count(mask, "!") != 1 || strings.Count(mask, "@") != 1 {
-		return errors.New("admin mask must use nick!user@host format")
-	}
+func splitHostmask(mask string) (nick, user, host string) {
 	nick, rest, _ := strings.Cut(mask, "!")
-	user, host, _ := strings.Cut(rest, "@")
-	if nick == "" || user == "" || host == "" || strings.Contains(nick, "@") {
-		return errors.New("admin mask must have a non-empty nick, user, and host")
-	}
-	if strings.IndexFunc(mask, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
-		return errors.New("admin mask cannot contain whitespace or control characters")
-	}
-	return nil
+	user, host, _ = strings.Cut(rest, "@")
+	return nick, user, host
 }
 
-// CheckPrivate returns true if target is not a channel (doesn't start with #).
+// matchWildcard performs case-insensitive glob matching where '*' matches zero
+// or more runes and '?' matches any single rune. All other characters are literal.
+func matchWildcard(pattern, value string) bool {
+	p := []rune(strings.ToLower(pattern))
+	v := []rune(strings.ToLower(value))
+
+	pi, vi := 0, 0
+	starIdx := -1
+	matchIdx := 0
+
+	for vi < len(v) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == v[vi]) {
+			pi++
+			vi++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = vi
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			vi = matchIdx
+		} else {
+			return false
+		}
+	}
+
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+// ValidateAdminMask accepts nick!user@host masks, wildcards and cloaks included.
+func ValidateAdminMask(mask string) error {
+	return config.ValidateAdminMask(mask)
+}
+
+// CheckPrivate returns true if target is not a valid IRC channel.
 func CheckPrivate(target string) bool {
-	return !strings.HasPrefix(target, "#")
-}
-
-// RFC 2812 compliant patterns
-var (
-	// Nick: starts with letter or special, followed by letters, digits, special, or hyphen
-	// Special chars: [\]^_`{|}
-	nickRegex = regexp.MustCompile(`^[a-zA-Z\[\]\\^\x60_{|}][a-zA-Z0-9\[\]\\^\x60_{|}\-]*$`)
-
-	// User: alphanumeric with optional ~ prefix, allows -_.
-	userRegex = regexp.MustCompile(`^~?[a-zA-Z0-9_.\-]+$`)
-
-	// Hostname: DNS labels (letters, digits, hyphens) separated by dots
-	hostnameRegex = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?\.)*[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?$`)
-)
-
-// ValidateHostmask validates an IRC hostmask in the format nick!user@host per RFC 2812.
-func ValidateHostmask(hostmask string) error {
-	if hostmask == "" {
-		return errors.New("hostmask cannot be empty")
-	}
-
-	// Find ! and @ positions
-	exclamIdx := strings.Index(hostmask, "!")
-	atIdx := strings.Index(hostmask, "@")
-
-	if exclamIdx == -1 {
-		return errors.New("hostmask must contain '!' (format: nick!user@host)")
-	}
-	if atIdx == -1 {
-		return errors.New("hostmask must contain '@' (format: nick!user@host)")
-	}
-	if exclamIdx >= atIdx {
-		return errors.New("'!' must come before '@' (format: nick!user@host)")
-	}
-
-	nick := hostmask[:exclamIdx]
-	user := hostmask[exclamIdx+1 : atIdx]
-	host := hostmask[atIdx+1:]
-
-	// Validate nick
-	if nick == "" {
-		return errors.New("nick cannot be empty")
-	}
-	if len(nick) > 30 {
-		return errors.New("nick too long (max 30 characters)")
-	}
-	if !nickRegex.MatchString(nick) {
-		return errors.New("invalid nick: must start with letter or special char, contain only letters, digits, special chars, or hyphens")
-	}
-
-	// Validate user
-	if user == "" {
-		return errors.New("user cannot be empty")
-	}
-	if len(user) > 64 {
-		return errors.New("user too long (max 64 characters)")
-	}
-	if !userRegex.MatchString(user) {
-		return errors.New("invalid user: must be alphanumeric with optional ~ prefix, allows -_.")
-	}
-
-	// Validate host
-	if host == "" {
-		return errors.New("host cannot be empty")
-	}
-	if len(host) > 253 {
-		return errors.New("host too long (max 253 characters)")
-	}
-
-	// Check if it's a valid IP address
-	if net.ParseIP(host) != nil {
-		return nil
-	}
-
-	// Check if it's a valid hostname
-	if !hostnameRegex.MatchString(host) {
-		return errors.New("invalid host: must be a valid hostname or IP address")
-	}
-
-	return nil
+	return !girc.IsValidChannel(target)
 }

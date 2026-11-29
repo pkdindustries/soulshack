@@ -5,19 +5,26 @@ import (
 	"strings"
 	"time"
 
-	"pkdindustries/soulshack/internal/core"
-
 	"github.com/alexschlessinger/pollytool/messages"
+
+	"pkdindustries/soulshack/internal/core"
 )
 
-// StatsCommand reports conversation statistics.
+// StatsCommand reports conversation statistics without leasing a turn or allocating a session.
 type StatsCommand struct{}
+
+var _ StatelessCommand = (*StatsCommand)(nil)
 
 func (c *StatsCommand) Name() string    { return "/stats" }
 func (c *StatsCommand) AdminOnly() bool { return false }
 
-func (c *StatsCommand) ExecuteTurn(turn *core.Turn) {
-	history := turn.Conversation.Messages()
+func (c *StatsCommand) Execute(ctx core.ChatContextInterface) {
+	snap, err := core.InspectConversation(ctx)
+	if err != nil {
+		ctx.GetLogger().Error("stats_inspect_failed", "error", err)
+		ctx.Reply("Failed to read conversation statistics.")
+		return
+	}
 
 	// Calculate token breakdown
 	totalInputTokens := 0
@@ -28,7 +35,7 @@ func (c *StatsCommand) ExecuteTurn(turn *core.Turn) {
 	counts := make(map[string]int)
 	storedMessages := 0
 
-	for _, msg := range history {
+	for _, msg := range snap.Messages {
 		// Token counting (including any internal usage-only records)
 		input := msg.GetInputTokens()
 		output := msg.GetOutputTokens()
@@ -62,12 +69,18 @@ func (c *StatsCommand) ExecuteTurn(turn *core.Turn) {
 	}
 
 	ttlStr := "disabled"
-	if ttl := turn.GetSystem().GetMemory().TTL(); ttl > 0 {
+	if ttl := ctx.GetSystem().GetMemory().TTL(); ttl > 0 {
 		ttlStr = fmt.Sprintf("after %s idle", formatDuration(ttl))
 	}
-	compacted := turn.Conversation.Compacted()
+
+	usage, hasUsage := snap.Usage, snap.HasUsage
+	if !hasUsage && snap.Exists && len(snap.Messages) > 0 {
+		usage, hasUsage = core.PeekConversationUsage(ctx)
+	}
+	compacted := snap.Compacted
+
 	contextStr := "no completed request"
-	if usage, ok := turn.Conversation.Usage(); ok {
+	if hasUsage {
 		contextStr = fmt.Sprintf("~%d tokens (no configured limit)", usage.EstimatedTokens)
 		if usage.Budget > 0 {
 			contextStr = fmt.Sprintf("~%d/%d tokens", usage.EstimatedTokens, usage.Budget)
@@ -98,7 +111,7 @@ func (c *StatsCommand) ExecuteTurn(turn *core.Turn) {
 		ttlStr,
 	)
 
-	turn.Reply(response)
+	ctx.Reply(response)
 }
 
 // formatDuration formats a duration into a human-readable string

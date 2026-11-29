@@ -2,10 +2,10 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/alexschlessinger/pollytool/artifacts"
@@ -24,6 +24,23 @@ const pageFloorTokens = 1_000
 
 // inlineCeilingTokens matches polly's threshold for storing tool output as an artifact.
 const inlineCeilingTokens = 10_000
+
+// errFloorProbe vetoes the provider call in contextFloor after polly computes ProjectionStats.
+var errFloorProbe = errors.New("context floor probe")
+
+// noopArtifactStore is a safe no-op artifacts.Store used solely to trigger polly's
+// built-in artifact reader schemas during contextFloor probing without a nil-embed hazard.
+type noopArtifactStore struct{}
+
+func (noopArtifactStore) Put(context.Context, artifacts.Blob) (artifacts.Ref, error) {
+	return artifacts.Ref{}, errors.New("artifact store disabled")
+}
+
+func (noopArtifactStore) Open(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("artifact store disabled")
+}
+
+func (noopArtifactStore) RemoveAll(context.Context) error { return nil }
 
 // MinContext is the smallest maxcontext that fits polly's floor, one message and one tool page.
 func MinContext(cfg *config.Configuration, registry *tools.ToolRegistry) int {
@@ -50,39 +67,31 @@ func CheckContextBudget(cfg *config.Configuration, registry *tools.ToolRegistry)
 	return nil
 }
 
-// contextFloor mirrors polly's private estimate of prompt plus tool schemas, builtins included.
+// contextFloor asks polly's own Agent projection for the exact token overhead of
+// prompt plus offered and built-in tool schemas, vetoing before any provider call.
 func contextFloor(prompt string, offered []tools.Tool) int {
-	floor := 0
+	reg := tools.NewToolRegistry(offered)
+	defer reg.Close()
+
+	agent := llm.NewAgent(nil, reg, llm.AgentConfig{ArtifactStore: noopArtifactStore{}})
+	defer agent.Close()
+
+	probe := messages.ChatMessage{Role: messages.MessageRoleUser, Content: "x"}
+	msgs := make([]messages.ChatMessage, 0, 2)
 	if prompt = strings.TrimSpace(prompt); prompt != "" {
-		floor = messages.EstimateMessageTokens(messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
+		msgs = append(msgs, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
 	}
-	for _, tool := range append(append([]tools.Tool(nil), offered...), builtinTools()...) {
-		floor += toolSchemaTokens(tool)
-	}
+	msgs = append(msgs, probe)
+
+	var floor int
+	_, _ = agent.Run(context.Background(), &llm.CompletionRequest{Messages: msgs}, &llm.AgentCallbacks{
+		BeforeFirstRequest: func(stats llm.ProjectionStats) error {
+			floor = max(0, stats.RequestEstimatedTokens-llm.EstimateMessageTokens(probe))
+			return errFloorProbe
+		},
+	})
 	return floor
 }
-
-func toolSchemaTokens(tool tools.Tool) int {
-	schema := tool.GetSchema()
-	if schema == nil {
-		return 0
-	}
-	tokens := 8
-	if raw, err := json.Marshal(schema.Raw); err == nil {
-		tokens += messages.EstimatedJSONTokens(string(raw))
-	}
-	return tokens
-}
-
-// schemaOnly is a never-used store that makes an agent install its builtins.
-type schemaOnly struct{ artifacts.Store }
-
-// builtinTools are the readers polly adds when an agent has an artifact store.
-var builtinTools = sync.OnceValue(func() []tools.Tool {
-	agent := llm.NewAgent(nil, nil, llm.AgentConfig{ArtifactStore: schemaOnly{}})
-	defer agent.Close()
-	return agent.ToolRegistry().All()
-})
 
 // messageShare: half the room above floor, leaving a page, clamped to [messageFloorTokens, inlineCeilingTokens].
 func messageShare(budget, floor int) int {
@@ -95,7 +104,7 @@ func messageShare(budget, floor int) int {
 
 // boundMessage replaces a message over share with head, tail and an artifact receipt.
 func boundMessage(ctx context.Context, store artifacts.Store, msg messages.ChatMessage, share int) (messages.ChatMessage, error) {
-	if store == nil || messages.EstimateMessageTokens(msg) <= share {
+	if store == nil || llm.EstimateMessageTokens(msg) <= share {
 		return msg, nil
 	}
 	ref, err := store.Put(ctx, artifacts.Blob{Kind: artifacts.KindText, MIMEType: "text/plain", Name: "message", Data: []byte(msg.Content)})
@@ -115,8 +124,23 @@ func boundMessage(ctx context.Context, store artifacts.Store, msg messages.ChatM
 	return bounded, nil
 }
 
+// truncatePreview returns s unchanged if len(s) <= maxBytes, otherwise a
+// UTF-8-valid prefix of at most maxBytes bytes followed by "...".
+func truncatePreview(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return "..."
+	}
+	return prefix(s, maxBytes) + "..."
+}
+
 // prefix is at most the first n bytes of s, cut at a rune boundary.
 func prefix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if n >= len(s) {
 		return s
 	}
@@ -128,6 +152,9 @@ func prefix(s string, n int) string {
 
 // suffix is at most the last n bytes of s, cut at a rune boundary.
 func suffix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if n >= len(s) {
 		return s
 	}

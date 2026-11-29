@@ -9,7 +9,7 @@ import (
 	"pkdindustries/soulshack/internal/llm"
 )
 
-// SetCommand handles the /set command for configuration changes
+// SetCommand handles the /set command for configuration changes.
 type SetCommand struct{}
 
 func (c *SetCommand) Name() string    { return "/set" }
@@ -25,10 +25,14 @@ func (c *SetCommand) Execute(turn core.ChatContextInterface) {
 
 	param, v := turn.GetArgs()[1], turn.GetArgs()[2:]
 	value := strings.Join(v, " ")
-	turn.GetLogger().Debug("config_change_requested", "param", param, "value", value)
 
-	// Handle standard config fields
 	field, ok := lookupConfigField(system, param)
+	loggedValue := value
+	if (ok && field.secret) || looksSensitiveParam(param) {
+		loggedValue = "[redacted]"
+	}
+	turn.GetLogger().Debug("config_change_requested", "param", param, "value", loggedValue)
+
 	if !ok {
 		turn.Reply(fmt.Sprintf("Unknown key. Available keys: %s", strings.Join(keys, ", ")))
 		return
@@ -49,7 +53,15 @@ func (c *SetCommand) Execute(turn core.ChatContextInterface) {
 		turn.Reply(fmt.Sprintf("invalid value for %s: %s", param, err))
 		return
 	}
-	cfg := turn.GetConfig()
 
+	cfg := system.GetConfig()
 	turn.Reply(fmt.Sprintf("%s set to: %s", param, field.getter(cfg)))
+}
+
+func looksSensitiveParam(param string) bool {
+	lower := strings.ToLower(param)
+	return strings.Contains(lower, "key") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "pass") ||
+		strings.Contains(lower, "token")
 }

@@ -1,17 +1,18 @@
 package commands
 
 import (
+	"slices"
 	"strings"
 
 	"pkdindustries/soulshack/internal/core"
 )
 
-// HelpCommand handles the /help command
+// HelpCommand handles the /help command.
 type HelpCommand struct {
 	registry *Registry
 }
 
-// NewHelpCommand creates a help command that can list registered commands
+// NewHelpCommand creates a help command that can list registered commands.
 func NewHelpCommand(registry *Registry) *HelpCommand {
 	return &HelpCommand{registry: registry}
 }
@@ -33,5 +34,6 @@ func (c *HelpCommand) Execute(turn core.ChatContextInterface) {
 		}
 	}
 
+	slices.Sort(names)
 	turn.Reply("Supported commands: " + strings.Join(names, ", "))
 }

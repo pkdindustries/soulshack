@@ -153,7 +153,7 @@ func TestWithheldToolsCannotBeRunAnyway(t *testing.T) {
 		}
 	}
 
-	narrowed, release := offeredRegistry(registry, offered)
+	narrowed, release := offeredRegistry(registry, offered, []string{subagent.ToolName}, true)
 	defer release()
 
 	if _, ok := narrowed.Get(subagent.ToolName); ok {
@@ -169,7 +169,7 @@ func TestWithheldToolsCannotBeRunAnyway(t *testing.T) {
 
 func TestUnnarrowedTurnUsesTheRegistryItself(t *testing.T) {
 	registry := parentRegistry(t)
-	same, release := offeredRegistry(registry, registry.All())
+	same, release := offeredRegistry(registry, registry.All(), nil, false)
 	defer release()
 	if same != registry {
 		t.Fatal("a turn offering every tool still derived a registry")
