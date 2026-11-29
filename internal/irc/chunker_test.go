@@ -1,8 +1,10 @@
 package irc
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -63,6 +65,54 @@ func TestChunker_SingleLine(t *testing.T) {
 		}
 	default:
 		t.Error("expected message to be sent immediately for complete line")
+	}
+}
+
+func TestChunker_StripsTrailingCR(t *testing.T) {
+	ch := make(chan string, 10)
+	chunker := NewChunker(ch, 400)
+
+	chunker.Write("first line\r\n\r\nsecond")
+	chunker.Write("\r")
+	chunker.Write("\nthird\r")
+	chunker.Flush()
+	close(ch)
+
+	var got []string
+	for msg := range ch {
+		got = append(got, msg)
+	}
+	want := []string{"first line", "second", "third"}
+	if len(got) != len(want) {
+		t.Fatalf("got chunks %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("chunk[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestChunker_ContextCancellationUnblocksWritesAndFlush(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// Unbuffered channel with no consumer would deadlock without context-aware sends.
+	ch := make(chan string)
+	chunker := NewChunkerWithContext(ctx, ch, 10)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chunker.Write("line one\nline two\n" + strings.Repeat("word ", 50))
+		chunker.Flush()
+	}()
+
+	// Cancel shortly after Write blocks on the unbuffered channel.
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Chunker blocked after context cancellation")
 	}
 }
 

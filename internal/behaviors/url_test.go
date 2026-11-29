@@ -1,20 +1,23 @@
 package behaviors
 
 import (
-	"github.com/alexschlessinger/pollytool/messages"
-	"pkdindustries/soulshack/internal/core"
+	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/lrstanley/girc"
 
 	pollyllm "github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/subagent"
 
-	"pkdindustries/soulshack/internal/subagents"
-
+	"pkdindustries/soulshack/internal/commands"
 	"pkdindustries/soulshack/internal/config"
+	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/irc"
+	"pkdindustries/soulshack/internal/subagents"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -310,4 +313,200 @@ func (b *blockingLLM) ChatCompletionStream(turn *core.Turn, req *pollyllm.Comple
 		done <- nil
 	}()
 	return core.CompletionStream{Chunks: out, Done: done}
+}
+
+func TestURLBehavior_IgnoresPrivateMessages(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.URLWatcher = true
+	})
+
+	cmdReg := commands.NewRegistry()
+	cmdReg.Register(&commands.CompletionCommand{})
+
+	reg := NewRegistry()
+	// URLBehavior registered BEFORE AddressedBehavior, matching bot/run.go.
+	reg.Register(&URLBehavior{})
+	reg.Register(&AddressedBehavior{CmdRegistry: cmdReg})
+
+	pm := mocktest.NewMockContext().
+		WithSystem(sys).
+		WithPrivate(true).
+		WithAddressed(false).
+		WithArgs("https://example.com/private")
+	ev := &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"soulshack", "https://example.com/private"},
+	}
+
+	if (&URLBehavior{}).Check(pm, ev) {
+		t.Fatal("URLBehavior.Check returned true for a private message")
+	}
+	if !reg.Process(pm, ev) {
+		t.Fatal("expected AddressedBehavior to handle PM URL")
+	}
+	if pm.ReplyCount() != 1 {
+		t.Fatalf("expected direct PM completion reply, got %v", pm.AllReplies())
+	}
+}
+
+type adminInspectingLLM struct {
+	mocktest.MockLLM
+	mu       sync.Mutex
+	sawAdmin []bool
+}
+
+func (a *adminInspectingLLM) ChatCompletionStream(turn *core.Turn, req *pollyllm.CompletionRequest) core.CompletionStream {
+	a.mu.Lock()
+	a.sawAdmin = append(a.sawAdmin, turn.IsAdmin())
+	a.mu.Unlock()
+	return a.MockLLM.ChatCompletionStream(turn, req)
+}
+
+func TestURLBehavior_UsesUnprivilegedBackground(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	inspector := &adminInspectingLLM{MockLLM: mocktest.MockLLM{Responses: []string{"summary"}}}
+	sys.LLM = inspector
+
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithAddressed(false)
+	settled(t, (&URLBehavior{}).execute(ctx, &girc.Event{Command: girc.PRIVMSG, Params: []string{"#test", "https://example.com"}}))
+
+	inspector.mu.Lock()
+	defer inspector.mu.Unlock()
+	if len(inspector.sawAdmin) != 1 {
+		t.Fatalf("expected 1 LLM call, got %d", len(inspector.sawAdmin))
+	}
+	if inspector.sawAdmin[0] {
+		t.Fatal("URLBehavior background turn retained admin privileges")
+	}
+}
+
+type barrierLLM struct {
+	started atomic.Int32
+	active  atomic.Int32
+	maxSeen atomic.Int32
+	release chan struct{}
+}
+
+func (b *barrierLLM) RunSubagent(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+	return core.SubagentResult{}, nil
+}
+
+func (b *barrierLLM) ChatCompletionStream(turn *core.Turn, req *pollyllm.CompletionRequest) core.CompletionStream {
+	out := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		defer close(out)
+		cur := b.active.Add(1)
+		for {
+			prev := b.maxSeen.Load()
+			if cur <= prev || b.maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		b.started.Add(1)
+		select {
+		case <-b.release:
+		case <-turn.Done():
+		}
+		b.active.Add(-1)
+		done <- nil
+	}()
+	return core.CompletionStream{Chunks: out, Done: done}
+}
+
+func TestURLBehavior_BoundedConcurrencyAndRateLimit(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.URLWatcherSilent = true
+	})
+
+	llmStub := &barrierLLM{release: make(chan struct{})}
+	sys.LLM = llmStub
+
+	now := time.Now()
+	b := &URLBehavior{
+		MaxConcurrent: 2,
+		RateBurst:     4,
+		RateInterval:  10 * time.Second,
+		now:           func() time.Time { return now },
+	}
+
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithAddressed(false)
+	ev := &girc.Event{Command: girc.PRIVMSG, Params: []string{"#test", "https://example.com"}}
+
+	// Launch 5 simultaneous URLs; at most 2 should run concurrently and the rest dropped.
+	dones := make([]<-chan struct{}, 5)
+	for i := range dones {
+		dones[i] = b.execute(ctx, ev)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for llmStub.started.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(llmStub.release)
+	for _, d := range dones {
+		settled(t, d)
+	}
+
+	if got := llmStub.maxSeen.Load(); got > 2 {
+		t.Fatalf("max concurrent URL workers = %d, want <= 2", got)
+	}
+	if got := llmStub.started.Load(); got != 2 {
+		t.Fatalf("started URL workers = %d, want 2 (excess dropped)", got)
+	}
+
+	// Token bucket had burst 4, 2 used above -> 2 remaining, then 3rd is rate-limited.
+	llmStub2 := &barrierLLM{release: make(chan struct{})}
+	close(llmStub2.release)
+	sys.SetLLM(llmStub2)
+	for range 3 {
+		settled(t, b.execute(ctx, ev))
+	}
+	if got := llmStub2.started.Load(); got != 2 {
+		t.Fatalf("rate-limited burst started %d, want 2", got)
+	}
+
+	// Advancing clock by RateInterval refills 1 token.
+	now = now.Add(10 * time.Second)
+	settled(t, b.execute(ctx, ev))
+	if got := llmStub2.started.Load(); got != 3 {
+		t.Fatalf("after refill started %d, want 3", got)
+	}
+}
+
+func TestURLBehavior_TrackedBySystemGoAndDrainedOnClose(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.URLWatcherSilent = true
+	})
+
+	llmStub := &barrierLLM{release: make(chan struct{})}
+	sys.LLM = llmStub
+	b := &URLBehavior{}
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithAddressed(false)
+	ev := &girc.Event{Command: girc.PRIVMSG, Params: []string{"#test", "https://example.com"}}
+
+	done := b.execute(ctx, ev)
+	deadline := time.Now().Add(2 * time.Second)
+	for llmStub.started.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Closing the system must cancel and drain the background URL worker cleanly.
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := sys.Close(closeCtx); err != nil {
+		t.Fatalf("sys.Close failed: %v", err)
+	}
+	settled(t, done)
+
+	// New executions after Close must not start.
+	settled(t, b.execute(ctx, ev))
+	if got := llmStub.started.Load(); got != 1 {
+		t.Fatalf("URL worker started after sys.Close: count=%d", got)
+	}
 }

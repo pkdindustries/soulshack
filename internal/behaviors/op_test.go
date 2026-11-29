@@ -5,9 +5,11 @@ import (
 	"testing"
 
 	"github.com/alexschlessinger/pollytool/messages"
+	"github.com/alexschlessinger/pollytool/subagent"
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/core"
+	"pkdindustries/soulshack/internal/subagents"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -108,5 +110,34 @@ func TestOpBehaviorForwardsEventToConversation(t *testing.T) {
 				}
 			}, nil)
 		})
+	}
+}
+
+func TestOpBehavior_CannotDelegateAndIsUnprivileged(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	inspector := &adminInspectingLLM{MockLLM: mocktest.MockLLM{Responses: []string{"thanks"}}}
+	sys.LLM = inspector
+	subagents.Register(sys.ToolRegistry, subagents.NewTracker())
+
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.OpWatcher = true
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithConfig(cfg).WithAdmin(true).WithSource("alice")
+	ev := &girc.Event{Command: girc.MODE, Source: &girc.Source{Name: "alice"}, Params: []string{"#test", "+o", "soulshack"}}
+
+	(&OpBehavior{}).Execute(ctx, ev)
+
+	req := inspector.GetLastRequest()
+	if req == nil {
+		t.Fatal("op behavior did not call LLM")
+	}
+	for _, tool := range req.Tools {
+		if tool.GetName() == subagent.ToolName {
+			t.Fatal("op behavior must not be offered spawn_agent")
+		}
+	}
+	inspector.mu.Lock()
+	defer inspector.mu.Unlock()
+	if len(inspector.sawAdmin) != 1 || inspector.sawAdmin[0] {
+		t.Fatalf("op behavior must run unprivileged, sawAdmin=%v", inspector.sawAdmin)
 	}
 }

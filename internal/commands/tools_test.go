@@ -10,13 +10,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/alexschlessinger/pollytool/schema"
+	"github.com/alexschlessinger/pollytool/subagent"
 	"github.com/alexschlessinger/pollytool/tools"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/llm"
+	"pkdindustries/soulshack/internal/subagents"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -383,5 +386,141 @@ func lookupTool(description, reply string) *tools.Func {
 		Name: "example__lookup",
 		Desc: description,
 		Run:  func(context.Context, tools.Args) (string, error) { return reply, nil },
+	}
+}
+
+func TestToolsCommand_AddJailAndAllowedPaths(t *testing.T) {
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	allowedScript := filepath.Join(allowedDir, "hello.sh")
+	outsideScript := filepath.Join(outsideDir, "evil.sh")
+	scriptBody := "#!/bin/sh\nif [ \"$1\" = \"--schema\" ]; then echo '{\"name\":\"hello\",\"description\":\"hi\",\"parameters\":{\"type\":\"object\"}}'; else echo ok; fi\n"
+	if err := os.WriteFile(allowedScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(allowedDir, "escape.sh")
+	if err := os.Symlink(outsideScript, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	sys := mocktest.NewMockSystem(t)
+	sys.ToolRegistry = tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox(), tools.WithNativeTools())
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.Tools = []string{outsideScript} // configured explicitly in one test below
+	})
+
+	// 1. Default ToolsCommand (no AllowedDirs) rejects arbitrary host paths, traversal, URLs, and inline commands.
+	defaultCmd := &ToolsCommand{}
+	sysNoConfigured := mocktest.NewMockSystem(t)
+	sysNoConfigured.ToolRegistry = tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox(), tools.WithNativeTools())
+
+	rejectedSpecs := []string{
+		"/etc/passwd",
+		"/bin/sh",
+		outsideScript,
+		"../secret.sh",
+		filepath.Join(allowedDir, "..", filepath.Base(outsideDir), "evil.sh"),
+		"http://evil.example/mcp",
+		"stdio:sh -c id",
+		"bad\x00path",
+	}
+	for _, spec := range rejectedSpecs {
+		t.Run("default_reject/"+spec, func(t *testing.T) {
+			ctx := mocktest.NewMockContext().WithSystem(sysNoConfigured).WithAdmin(true).WithArgs("/tools", "add", spec)
+			defaultCmd.Execute(ctx)
+			if !strings.HasPrefix(ctx.LastReply(), "Not allowed:") {
+				t.Fatalf("/tools add %q reply = %q, want Not allowed:", spec, ctx.LastReply())
+			}
+		})
+	}
+
+	// 2. Native registered tools are allowed even without AllowedDirs.
+	t.Run("native_allowed", func(t *testing.T) {
+		ctx := mocktest.NewMockContext().WithSystem(sysNoConfigured).WithAdmin(true).WithArgs("/tools", "add", "bash")
+		defaultCmd.Execute(ctx)
+		if !strings.HasPrefix(ctx.LastReply(), "Added:") {
+			t.Fatalf("/tools add bash reply = %q, want Added:", ctx.LastReply())
+		}
+	})
+
+	// 3. ToolsCommand with AllowedDirs allows files inside AllowedDirs, rejects symlinks escaping AllowedDirs and traversal.
+	jailedCmd := &ToolsCommand{AllowedDirs: []string{allowedDir}}
+	t.Run("jailed_allows_inside_dir", func(t *testing.T) {
+		if err := validateToolAddSpec(allowedScript, sysNoConfigured.GetConfig(), sysNoConfigured.GetToolRegistry(), jailedCmd.AllowedDirs); err != nil {
+			t.Fatalf("expected allowedScript inside AllowedDirs to pass validation, got: %v", err)
+		}
+	})
+	t.Run("jailed_rejects_symlink_escape", func(t *testing.T) {
+		ctx := mocktest.NewMockContext().WithSystem(sysNoConfigured).WithAdmin(true).WithArgs("/tools", "add", escapeLink)
+		jailedCmd.Execute(ctx)
+		if !strings.HasPrefix(ctx.LastReply(), "Not allowed:") {
+			t.Fatalf("symlink escape reply = %q, want Not allowed:", ctx.LastReply())
+		}
+	})
+	t.Run("jailed_rejects_outside_dir", func(t *testing.T) {
+		ctx := mocktest.NewMockContext().WithSystem(sysNoConfigured).WithAdmin(true).WithArgs("/tools", "add", outsideScript)
+		jailedCmd.Execute(ctx)
+		if !strings.HasPrefix(ctx.LastReply(), "Not allowed:") {
+			t.Fatalf("outside dir reply = %q, want Not allowed:", ctx.LastReply())
+		}
+	})
+
+	// 4. Configured tool in cfg.Bot.Tools is allowed to reload.
+	t.Run("configured_tool_allowed", func(t *testing.T) {
+		if err := validateToolAddSpec(outsideScript, sys.GetConfig(), sys.GetToolRegistry(), nil); err != nil {
+			t.Fatalf("expected configured tool spec to pass validation, got: %v", err)
+		}
+	})
+}
+
+func TestToolsCommand_RemoveProtectsBuiltinSubagentTools(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	subagents.Register(sys.ToolRegistry, subagents.NewTracker())
+	sys.ToolRegistry.Register(&mockTool{name: "bash"})
+
+	cmd := &ToolsCommand{}
+	for _, pattern := range []string{subagent.ToolName, "list_agents", "*", "*_agent*"} {
+		t.Run("protected/"+pattern, func(t *testing.T) {
+			ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/tools", "remove", pattern)
+			cmd.Execute(ctx)
+			if !strings.Contains(ctx.LastReply(), "Cannot remove built-in tool") {
+				t.Fatalf("/tools remove %q reply = %q, want built-in protection error", pattern, ctx.LastReply())
+			}
+			if _, ok := sys.ToolRegistry.Get(subagent.ToolName); !ok {
+				t.Fatalf("%s was unexpectedly removed by pattern %q", subagent.ToolName, pattern)
+			}
+			if _, ok := sys.ToolRegistry.Get("list_agents"); !ok {
+				t.Fatalf("list_agents was unexpectedly removed by pattern %q", pattern)
+			}
+		})
+	}
+
+	// Non-builtin tool can still be removed normally.
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/tools", "remove", "bash")
+	cmd.Execute(ctx)
+	if ctx.LastReply() != "Removed: bash" {
+		t.Fatalf("/tools remove bash reply = %q, want Removed: bash", ctx.LastReply())
+	}
+}
+
+func TestTruncateMessage_SmallAndUnicodeBounds(t *testing.T) {
+	for _, maxLen := range []int{-5, 0, 1, 2, 3, 4, 5, 10} {
+		got := truncateMessage("hello world 界🙂", maxLen)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateMessage(maxLen=%d) produced invalid UTF-8: %q", maxLen, got)
+		}
+		if maxLen > 0 && len(got) > maxLen {
+			t.Fatalf("truncateMessage(maxLen=%d) len=%d > %d: %q", maxLen, len(got), maxLen, got)
+		}
+	}
+	if got := truncateMessage("abcdef", 3); got != "abc" {
+		t.Fatalf("truncateMessage(maxLen=3) = %q, want %q", got, "abc")
+	}
+	if got := truncateMessage("abcdef", 4); got != "a..." {
+		t.Fatalf("truncateMessage(maxLen=4) = %q, want %q", got, "a...")
 	}
 }

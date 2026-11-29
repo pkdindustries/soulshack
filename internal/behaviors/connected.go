@@ -1,14 +1,14 @@
 package behaviors
 
 import (
-	"log/slog"
+	"strings"
 
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/irc"
 )
 
-// ConnectedBehavior joins the configured channel when the bot connects
+// ConnectedBehavior joins the configured channel when the bot connects.
 type ConnectedBehavior struct{}
 
 func (b *ConnectedBehavior) Name() string {
@@ -25,10 +25,15 @@ func (b *ConnectedBehavior) Check(ctx irc.ChatContextInterface, event *girc.Even
 
 func (b *ConnectedBehavior) Execute(ctx irc.ChatContextInterface, event *girc.Event) {
 	cfg := ctx.GetConfig()
-	slog.Info("channel_joining", "channel", cfg.Server.Channel)
+	channel := strings.TrimSpace(cfg.Server.Channel)
+	if channel == "" {
+		ctx.GetLogger().Info("channel_join_skipped", "reason", "no channel configured")
+		return
+	}
+	ctx.GetLogger().Info("channel_joining", "channel", channel)
 	if cfg.Server.ChannelKey != "" {
-		ctx.JoinWithKey(cfg.Server.Channel, cfg.Server.ChannelKey)
+		ctx.JoinWithKey(channel, cfg.Server.ChannelKey)
 	} else {
-		ctx.Join(cfg.Server.Channel)
+		ctx.Join(channel)
 	}
 }

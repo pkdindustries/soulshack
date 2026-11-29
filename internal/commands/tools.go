@@ -3,16 +3,34 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"path"
+	"path/filepath"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/alexschlessinger/pollytool/subagent"
+	"github.com/alexschlessinger/pollytool/tools"
+
+	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/llm"
-
-	"github.com/alexschlessinger/pollytool/tools"
 )
 
+// protectedBuiltinTools cannot be deleted via /tools remove.
+var protectedBuiltinTools = map[string]bool{
+	subagent.ToolName: true, // "spawn_agent"
+	"list_agents":     true,
+}
+
 // ToolsCommand handles the /tools command for managing tools.
-type ToolsCommand struct{}
+type ToolsCommand struct {
+	// AllowedDirs optionally specifies filesystem directories from which /tools add
+	// may load new tool scripts or MCP configs. When empty, /tools add only allows
+	// registered native tools and already-configured or active tool specs.
+	AllowedDirs []string
+}
 
 func (c *ToolsCommand) Name() string    { return "/tools" }
 func (c *ToolsCommand) AdminOnly() bool { return false } // We handle permissions internally
@@ -109,12 +127,19 @@ func parseToolName(name string) (namespace, bareName string) {
 }
 
 func (c *ToolsCommand) addTool(turn core.ChatContextInterface, toolPath string) {
+	toolPath = strings.TrimSpace(toolPath)
 	if toolPath == "" {
 		turn.Reply("Usage: /tools add <path>")
 		return
 	}
 
-	result, err := turn.GetSystem().AddTool(toolPath, llm.CheckContextBudget)
+	sys := turn.GetSystem()
+	if err := validateToolAddSpec(toolPath, sys.GetConfig(), sys.GetToolRegistry(), c.AllowedDirs); err != nil {
+		turn.Reply(fmt.Sprintf("Not allowed: %v", err))
+		return
+	}
+
+	result, err := sys.AddTool(toolPath, llm.CheckContextBudget)
 	if err != nil {
 		if errors.Is(err, core.ErrToolBudgetRejected) {
 			turn.Reply(fmt.Sprintf("Not added: %v", err))
@@ -125,6 +150,96 @@ func (c *ToolsCommand) addTool(turn core.ChatContextInterface, toolPath string) 
 	}
 
 	turn.Reply(formatLoadResult(result))
+}
+
+// validateToolAddSpec restricts /tools add to registered native tools, already-configured or
+// currently-loaded tool specs, or canonicalized paths inside allowedDirs without traversal.
+func validateToolAddSpec(spec string, cfg *config.Configuration, registry *tools.ToolRegistry, allowedDirs []string) error {
+	if spec == "" {
+		return errors.New("tool path cannot be empty")
+	}
+	if strings.IndexFunc(spec, func(r rune) bool { return r == 0 || unicode.IsControl(r) }) >= 0 {
+		return errors.New("tool path contains invalid control characters")
+	}
+	if hasPathTraversalSegment(spec) {
+		return errors.New("path traversal ('..') is not allowed")
+	}
+
+	// 1. Registered native tool (no path separators).
+	if !strings.ContainsAny(spec, `/\`) && registry != nil && registry.HasNativeTool(spec) {
+		return nil
+	}
+
+	// 2. Exact match (or canonicalized realpath match) against startup-configured or active tools.
+	specReal, specRealErr := canonicalPath(spec)
+	matchesAllowedSpec := func(existing string) bool {
+		if existing == "" {
+			return false
+		}
+		if existing == spec {
+			return true
+		}
+		if specRealErr == nil {
+			if existingReal, err := canonicalPath(existing); err == nil && existingReal == specReal {
+				return true
+			}
+		}
+		return false
+	}
+
+	if cfg != nil && cfg.Bot != nil {
+		for _, configured := range cfg.Bot.Tools {
+			if matchesAllowedSpec(configured) {
+				return nil
+			}
+		}
+	}
+	if registry != nil {
+		for _, loader := range registry.GetActiveToolLoaders() {
+			if matchesAllowedSpec(loader.Source) {
+				return nil
+			}
+		}
+		for _, tool := range registry.All() {
+			if matchesAllowedSpec(tool.GetSource()) {
+				return nil
+			}
+		}
+	}
+
+	// 3. Filesystem path strictly inside an explicitly configured allowed directory.
+	if len(allowedDirs) > 0 && specRealErr == nil {
+		for _, dir := range allowedDirs {
+			dirReal, err := canonicalPath(dir)
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(dirReal, specReal)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil
+			}
+		}
+	}
+
+	return errors.New("tool must be a registered native tool, an already-configured tool, or inside an allowed tool directory")
+}
+
+func hasPathTraversalSegment(p string) bool {
+	normalized := strings.ReplaceAll(p, `\`, "/")
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
 }
 
 // formatLoadResult creates a compact message for all loaded tools
@@ -143,8 +258,14 @@ func formatLoadResult(result tools.LoadResult) string {
 }
 
 func (c *ToolsCommand) removeTool(turn core.ChatContextInterface, pattern string) {
+	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		turn.Reply("Usage: /tools remove <name or pattern>")
+		return
+	}
+
+	if protected := matchedProtectedTools(pattern, turn.GetSystem().GetToolRegistry()); len(protected) > 0 {
+		turn.Reply(fmt.Sprintf("Cannot remove built-in tool: %s", strings.Join(protected, ", ")))
 		return
 	}
 
@@ -168,6 +289,27 @@ func (c *ToolsCommand) removeTool(turn core.ChatContextInterface, pattern string
 	} else {
 		turn.Reply(fmt.Sprintf("Removed: %s", formatToolList(removed)))
 	}
+}
+
+func matchedProtectedTools(pattern string, registry *tools.ToolRegistry) []string {
+	if protectedBuiltinTools[pattern] {
+		return []string{pattern}
+	}
+	if !strings.Contains(pattern, "*") || registry == nil {
+		return nil
+	}
+	var matched []string
+	for _, tool := range registry.All() {
+		name := tool.GetName()
+		if !protectedBuiltinTools[name] {
+			continue
+		}
+		if ok, _ := path.Match(pattern, name); ok {
+			matched = append(matched, name)
+		}
+	}
+	slices.Sort(matched)
+	return matched
 }
 
 // formatToolList formats a list of tool names in grouped format
@@ -200,13 +342,41 @@ func formatGroupedSummary(groups map[string]int, order []string) string {
 	return strings.Join(parts, ", ")
 }
 
-// truncateMessage truncates a message to maxLen with ellipsis
+// truncateMessage truncates a message to maxLen bytes (UTF-8 safe), appending "..."
+// when maxLen >= 4.
 func truncateMessage(message string, maxLen int) string {
 	if maxLen <= 0 {
 		maxLen = 350
 	}
-	if len(message) > maxLen {
-		return message[:maxLen-3] + "..."
+	if len(message) <= maxLen {
+		return message
 	}
-	return message
+	if maxLen < 4 {
+		return truncateUTF8(message, maxLen)
+	}
+	return truncateUTF8(message, maxLen-3) + "..."
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	// If the rune starting at n fits within maxBytes, include it.
+	if n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if n+size <= maxBytes {
+			n += size
+		}
+	}
+	return s[:n]
 }

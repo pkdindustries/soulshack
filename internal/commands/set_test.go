@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"bytes"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	"pkdindustries/soulshack/internal/config"
+	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/llm"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
@@ -256,6 +259,8 @@ func TestSetCommand_ChunkMaxEdgeCases(t *testing.T) {
 		wantError bool
 	}{
 		{"zero", "0", 0, false},
+		{"below min", "3", 350, true},
+		{"at min", "4", 4, false},
 		{"small", "10", 10, false},
 		{"normal", "350", 350, false},
 		{"negative", "-1", 350, true},
@@ -368,5 +373,122 @@ func TestSetCommand_RefusesBudgetsTurnsCannotFit(t *testing.T) {
 	(&SetCommand{}).Execute(ctx.Turn())
 	if !strings.Contains(ctx.LastReply(), "below") || mockSys.GetConfig().Bot.Prompt != prompt {
 		t.Fatalf("a prompt that outgrew maxcontext was accepted: %q", ctx.LastReply())
+	}
+}
+
+type loggerOverrideContext struct {
+	core.ChatContextInterface
+	logger *slog.Logger
+}
+
+func (c *loggerOverrideContext) GetLogger() *slog.Logger { return c.logger }
+
+func TestSetCommand_RedactsSecretsBeforeDebugLogging(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	const secretVal = "sk-super-secret-value-99999"
+	base := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/set", "openaikey", secretVal)
+	ctx := &loggerOverrideContext{ChatContextInterface: base, logger: logger}
+
+	(&SetCommand{}).Execute(ctx)
+
+	if strings.Contains(logBuf.String(), secretVal) {
+		t.Fatalf("debug log leaked plaintext secret: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "[redacted]") {
+		t.Fatalf("debug log missing [redacted]: %s", logBuf.String())
+	}
+	if strings.Contains(base.LastReply(), secretVal) || !strings.Contains(base.LastReply(), "[redacted]") {
+		t.Fatalf("reply leaked secret or missing fixed redaction: %q", base.LastReply())
+	}
+	if got := sys.GetConfig().API.OpenAIKey; got != secretVal {
+		t.Fatalf("OpenAIKey was not stored: got %q", got)
+	}
+}
+
+func TestSetAndGet_StreamSetting(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/set", "stream", "false")
+	(&SetCommand{}).Execute(ctx)
+	if ctx.LastReply() != "stream set to: false" {
+		t.Fatalf("/set stream false reply = %q", ctx.LastReply())
+	}
+	if sys.GetConfig().Model.Stream {
+		t.Fatal("Model.Stream was not updated to false")
+	}
+
+	getCtx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(false).WithArgs("/get", "stream")
+	(&GetCommand{}).Execute(getCtx)
+	if getCtx.LastReply() != "stream: false" {
+		t.Fatalf("/get stream reply = %q", getCtx.LastReply())
+	}
+}
+
+func TestGetCommand_RestrictsSensitiveSettingsAndFixedRedaction(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.Admins = []string{"boss!u@h"}
+		c.Bot.Prompt = "secret system prompt"
+		c.API.OpenAIURL = "https://internal.openai.local"
+		c.API.OllamaURL = "http://internal.ollama.local:11434"
+		c.API.OpenAIKey = "sk-1234567890abcdef"
+		c.API.AnthropicKey = "ab"
+		c.API.GeminiKey = ""
+	})
+
+	restricted := []string{
+		"admins", "prompt", "openaiurl", "ollamaurl",
+		"openaikey", "anthropickey", "geminikey", "ollamakey",
+		"deepseekkey", "openrouterkey", "huggingfacekey",
+	}
+	for _, key := range restricted {
+		t.Run("nonadmin_blocked/"+key, func(t *testing.T) {
+			ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(false).WithArgs("/get", key)
+			(&GetCommand{}).Execute(ctx)
+			if !strings.Contains(ctx.LastReply(), "permission") {
+				t.Fatalf("non-admin /get %s = %q, want permission denial", key, ctx.LastReply())
+			}
+		})
+	}
+
+	// Non-admin usage output does not advertise restricted keys.
+	usageCtx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(false).WithArgs("/get")
+	(&GetCommand{}).Execute(usageCtx)
+	for _, hidden := range []string{"openaikey", "prompt", "openaiurl", "ollamaurl"} {
+		if strings.Contains(usageCtx.LastReply(), hidden) {
+			t.Fatalf("non-admin /get usage exposed restricted key %q: %s", hidden, usageCtx.LastReply())
+		}
+	}
+
+	// Non-admin can still read public settings.
+	pubCtx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(false).WithArgs("/get", "model")
+	(&GetCommand{}).Execute(pubCtx)
+	if !strings.HasPrefix(pubCtx.LastReply(), "model:") {
+		t.Fatalf("non-admin /get model = %q", pubCtx.LastReply())
+	}
+
+	// Admin reads fixed-length redaction for keys of any length (no prefix or length leak).
+	for _, key := range []string{"openaikey", "anthropickey"} {
+		ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/get", key)
+		(&GetCommand{}).Execute(ctx)
+		if got, want := ctx.LastReply(), key+": [redacted]"; got != want {
+			t.Fatalf("admin /get %s = %q, want %q", key, got, want)
+		}
+	}
+
+	// Empty key still reports (not set).
+	emptyCtx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/get", "geminikey")
+	(&GetCommand{}).Execute(emptyCtx)
+	if got := emptyCtx.LastReply(); got != "geminikey: (not set)" {
+		t.Fatalf("admin /get geminikey = %q, want %q", got, "geminikey: (not set)")
+	}
+
+	// Admin can read admins, prompt, openaiurl, ollamaurl.
+	adminCtx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true).WithArgs("/get", "admins")
+	(&GetCommand{}).Execute(adminCtx)
+	if adminCtx.LastReply() != "admins: boss!u@h" {
+		t.Fatalf("admin /get admins = %q", adminCtx.LastReply())
 	}
 }
