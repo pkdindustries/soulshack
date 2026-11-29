@@ -282,3 +282,34 @@ func TestAddAndRemoveToolWithStoreSyncsConfigWithoutBlockingStore(t *testing.T) 
 		t.Fatalf("Bot.Tools still contains removed spec: %v", store.Snapshot().Bot.Tools)
 	}
 }
+
+func TestSubagentSpecDefaultsAndOverrides(t *testing.T) {
+	// Zero-value compatibility for ad-hoc callers.
+	adhoc := core.SubagentSpec{
+		Task:  "lookup",
+		Label: "research",
+	}
+	if adhoc.RestrictTools || adhoc.Model != "" || adhoc.Prompt != "" || adhoc.ThinkingEffort != "" || adhoc.MaxTokens != 0 || adhoc.Temperature != nil || adhoc.Timeout != 0 || len(adhoc.History) != 0 {
+		t.Fatalf("unexpected non-zero ad-hoc defaults: %+v", adhoc)
+	}
+
+	temp := float32(0.0)
+	configured := core.SubagentSpec{
+		Task:           "summarize url",
+		Label:          "url-watcher",
+		Model:          "anthropic/claude-haiku-4-5",
+		Prompt:         "be concise",
+		ThinkingEffort: "low",
+		MaxTokens:      512,
+		Temperature:    &temp,
+		Tools:          []string{"web__fetch"},
+		RestrictTools:  true,
+		Timeout:        30 * time.Second,
+		History: []messages.ChatMessage{
+			{Role: messages.MessageRoleUser, Content: "(nick:alice) check this"},
+		},
+	}
+	if !configured.RestrictTools || configured.Temperature == nil || *configured.Temperature != 0.0 || len(configured.History) != 1 || configured.Timeout != 30*time.Second {
+		t.Fatalf("unexpected configured SubagentSpec: %+v", configured)
+	}
+}

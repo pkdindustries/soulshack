@@ -42,26 +42,39 @@ func NewPollyLLM(config config.APIConfig) *PollyLLM {
 	return &PollyLLM{client: llm.NewMultiPass(apiKeys)}
 }
 
+// turnOptions configures tool isolation and built-in visibility for a single turn.
+type turnOptions struct {
+	denied          []string
+	restricted      bool
+	disableTools    bool
+	disableBuiltins bool
+}
+
 // ChatCompletionStream returns IRC output and the completion's final outcome.
 func (p *PollyLLM) ChatCompletionStream(turn *core.Turn, req *CompletionRequest) core.CompletionStream {
 	var denied []string
 	if turn.Silent {
 		denied = core.ChannelWriteTools(turn.GetSystem().GetToolRegistry())
 	}
-	return p.chatCompletionStream(turn, req, turn.GetConfig(), denied, turn.Silent)
+	return p.chatCompletionStream(turn, req, turn.GetConfig(), turnOptions{
+		denied:     denied,
+		restricted: turn.Silent,
+	})
 }
 
 func (p *PollyLLM) chatCompletionStream(
 	turn *core.Turn,
 	req *CompletionRequest,
 	cfg *config.Configuration,
-	denied []string,
-	restricted bool,
+	opts turnOptions,
 ) core.CompletionStream {
 	if cfg == nil {
 		cfg = turn.GetConfig()
 	}
 	req.BaseURL = baseURLForModel(req.Model, cfg.API)
+	if opts.disableTools {
+		req.Tools = nil
+	}
 
 	output := make(chan string, 10)
 	done := make(chan error, 1)
@@ -84,14 +97,28 @@ func (p *PollyLLM) chatCompletionStream(
 			close(done)
 		}()
 
-		registry, release := offeredRegistry(turn.GetSystem().GetToolRegistry(), req.Tools, denied, restricted)
+		var registry *tools.ToolRegistry
+		var release func()
+		if opts.disableTools {
+			empty := tools.NewToolRegistry(nil)
+			registry, release = empty, func() { _ = empty.Close() }
+		} else {
+			registry, release = offeredRegistry(turn.GetSystem().GetToolRegistry(), req.Tools, opts.denied, opts.restricted)
+		}
 		defer release()
 
-		agent := CreateAgent(p.client, registry, llm.AgentConfig{
+		agentCfg := llm.AgentConfig{
 			MaxIterations: turnMaxIterations,
 			ToolTimeout:   cfg.API.Timeout,
-			ArtifactStore: turn.Conversation.Artifacts(),
-		})
+			DisableTools:  opts.disableTools,
+		}
+		if opts.disableTools || opts.disableBuiltins {
+			agentCfg.Builtins = []string{}
+		} else {
+			agentCfg.ArtifactStore = turn.Conversation.Artifacts()
+		}
+
+		agent := CreateAgent(p.client, registry, agentCfg)
 		defer agent.Close()
 
 		cb := newCallbackHandler(turn, framer, cfg)
@@ -368,9 +395,9 @@ func (h *callbackHandler) onError(err error) {
 	h.framer.Write("Error: " + SanitizeError(err))
 }
 
-// CreateAgent builds an agent over the caller-owned registry. Polly's builtins are installed only with an artifact store.
+// CreateAgent builds an agent over the caller-owned registry. Polly's builtins are installed only with an artifact store and enabled tools.
 func CreateAgent(client llm.LLM, registry *tools.ToolRegistry, config llm.AgentConfig) *llm.Agent {
-	if config.ArtifactStore == nil {
+	if config.ArtifactStore == nil || config.DisableTools {
 		config.Builtins = []string{}
 	}
 	return llm.NewAgent(client, registry, config)
@@ -378,11 +405,16 @@ func CreateAgent(client llm.LLM, registry *tools.ToolRegistry, config llm.AgentC
 
 // offeredRegistry narrows registry to the offered tools, since the agent runs by registry, not request.
 // Whenever a turn has restrictions (Silent, explicit denied tools, or withheld tools), it returns
-// a snapshot-isolated derived registry so concurrent /tools add cannot bypass turn-level restrictions.
-// release closes only the derived view.
+// a standalone snapshot registry (no parent link, no inherited native built-in markers) so closing
+// it never touches parent MCP clients and concurrent /tools add cannot bypass turn-level restrictions.
+// release closes only the standalone snapshot.
 func offeredRegistry(registry *tools.ToolRegistry, offered []tools.Tool, denied []string, restricted bool) (*tools.ToolRegistry, func()) {
 	nothing := func() {}
 	if registry == nil {
+		if restricted {
+			empty := tools.NewToolRegistry(nil)
+			return empty, func() { _ = empty.Close() }
+		}
 		return nil, nothing
 	}
 
@@ -394,43 +426,31 @@ func offeredRegistry(registry *tools.ToolRegistry, offered []tools.Tool, denied 
 	}
 
 	present := make(map[string]bool, len(offered))
-	allowed := make([]string, 0, len(offered))
+	allowedTools := make([]tools.Tool, 0, len(offered))
 	for _, tool := range offered {
+		if tool == nil {
+			continue
+		}
 		name := tool.GetName()
 		if deniedSet[name] || present[name] {
 			continue
 		}
 		present[name] = true
-		allowed = append(allowed, name)
+		allowedTools = append(allowedTools, tool)
 	}
 
-	var withheld []string
+	withheld := false
 	for _, tool := range registry.All() {
-		name := tool.GetName()
-		if !present[name] {
-			withheld = append(withheld, name)
+		if !present[tool.GetName()] {
+			withheld = true
+			break
 		}
 	}
 
-	if !restricted && len(deniedSet) == 0 && len(withheld) == 0 {
+	if !restricted && len(deniedSet) == 0 && !withheld {
 		return registry, nothing
 	}
 
-	var opts []tools.DeriveOption
-	if len(allowed) == 0 {
-		opts = append(opts, tools.DenyTools("*"))
-	} else {
-		opts = append(opts, tools.AllowTools(allowed...))
-		denyPatterns := make([]string, 0, len(deniedSet)+len(withheld))
-		for name := range deniedSet {
-			denyPatterns = append(denyPatterns, name)
-		}
-		denyPatterns = append(denyPatterns, withheld...)
-		if len(denyPatterns) > 0 {
-			opts = append(opts, tools.DenyTools(denyPatterns...))
-		}
-	}
-
-	derived := registry.Derive(opts...)
-	return derived, func() { derived.Close() }
+	snapshot := tools.NewToolRegistry(allowedTools)
+	return snapshot, func() { _ = snapshot.Close() }
 }

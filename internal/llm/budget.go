@@ -48,9 +48,17 @@ func MinContext(cfg *config.Configuration, registry *tools.ToolRegistry) int {
 	if registry != nil {
 		offered = registry.All()
 	}
-	floor := contextFloor(cfg.Bot.Prompt, offered)
+	floor := contextFloorFor(cfg.Bot.Prompt, offered, true)
 	if cfg.Bot.Subagents {
-		floor = max(floor, contextFloor(fmt.Sprintf(childPrompt, cfg.Server.Nick), offered))
+		floor = max(floor, contextFloorFor(fmt.Sprintf(childPrompt, cfg.Server.Nick), offered, true))
+	}
+	for _, agent := range cfg.Agents {
+		prompt := strings.TrimSpace(agent.Prompt)
+		if prompt == "" {
+			prompt = fmt.Sprintf(childPrompt, cfg.Server.Nick)
+		}
+		agentTools := filterAllowedTools(registry, agent.Tools)
+		floor = max(floor, contextFloorFor(prompt, agentTools, false))
 	}
 	return floor + messageFloorTokens + pageFloorTokens
 }
@@ -70,10 +78,26 @@ func CheckContextBudget(cfg *config.Configuration, registry *tools.ToolRegistry)
 // contextFloor asks polly's own Agent projection for the exact token overhead of
 // prompt plus offered and built-in tool schemas, vetoing before any provider call.
 func contextFloor(prompt string, offered []tools.Tool) int {
+	return contextFloorFor(prompt, offered, true)
+}
+
+// contextFloorFor computes the token overhead of prompt plus only the actually offered
+// tools and (when includeBuiltins is true) polly's private built-in tool schemas.
+func contextFloorFor(prompt string, offered []tools.Tool, includeBuiltins bool) int {
 	reg := tools.NewToolRegistry(offered)
 	defer reg.Close()
 
-	agent := llm.NewAgent(nil, reg, llm.AgentConfig{ArtifactStore: noopArtifactStore{}})
+	agentCfg := llm.AgentConfig{}
+	if includeBuiltins {
+		agentCfg.ArtifactStore = noopArtifactStore{}
+	} else {
+		agentCfg.Builtins = []string{}
+		if len(offered) == 0 {
+			agentCfg.DisableTools = true
+		}
+	}
+
+	agent := llm.NewAgent(nil, reg, agentCfg)
 	defer agent.Close()
 
 	probe := messages.ChatMessage{Role: messages.MessageRoleUser, Content: "x"}

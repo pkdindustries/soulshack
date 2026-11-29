@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -102,6 +104,11 @@ func (c *Configuration) Validate() error {
 		errs = append(errs, fmt.Errorf("invalid apitimeout: %w", err))
 	}
 
+	// Agents validation
+	if err := ValidateAgents(c.Agents); err != nil {
+		errs = append(errs, err)
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -113,20 +120,25 @@ func ValidatePort(port int) error {
 	return nil
 }
 
-// ValidateAdminMask accepts nick!user@host masks, wildcards and cloaks included.
-func ValidateAdminMask(mask string) error {
+// ValidateHostmask accepts nick!user@host masks, wildcards and cloaks included.
+func ValidateHostmask(mask string) error {
 	if strings.Count(mask, "!") != 1 || strings.Count(mask, "@") != 1 {
-		return errors.New("admin mask must use nick!user@host format")
+		return errors.New("hostmask must use nick!user@host format")
 	}
 	nick, rest, _ := strings.Cut(mask, "!")
 	user, host, _ := strings.Cut(rest, "@")
 	if nick == "" || user == "" || host == "" || strings.Contains(nick, "@") {
-		return errors.New("admin mask must have a non-empty nick, user, and host")
+		return errors.New("hostmask must have a non-empty nick, user, and host")
 	}
 	if hasSpaceOrControl(mask) {
-		return errors.New("admin mask cannot contain whitespace or control characters")
+		return errors.New("hostmask cannot contain whitespace or control characters")
 	}
 	return nil
+}
+
+// ValidateAdminMask accepts nick!user@host masks, wildcards and cloaks included.
+func ValidateAdminMask(mask string) error {
+	return ValidateHostmask(mask)
 }
 
 // ValidateLogLevel checks that level is empty or one of debug, info, warn, error.
@@ -231,6 +243,224 @@ func ValidateSubagentMaxPerChat(n int) error {
 		return fmt.Errorf("provide an integer of at least 0, got %d", n)
 	}
 	return nil
+}
+
+// ValidateAgentName checks that name is non-empty and contains only [a-zA-Z0-9_-].
+func ValidateAgentName(name string) error {
+	if name == "" {
+		return errors.New("agent name cannot be empty")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit && c != '_' && c != '-' {
+			return fmt.Errorf("agent name %q must match [a-zA-Z0-9_-]+", name)
+		}
+	}
+	return nil
+}
+
+// ValidateToolPattern checks that pattern is a non-empty, whitespace/control-free path.Match glob.
+func ValidateToolPattern(pattern string) error {
+	if pattern == "" {
+		return errors.New("tool pattern cannot be empty")
+	}
+	if hasSpaceOrControl(pattern) {
+		return fmt.Errorf("tool pattern %q cannot contain whitespace or control characters", pattern)
+	}
+	if _, err := path.Match(pattern, ""); err != nil {
+		return fmt.Errorf("invalid tool glob pattern %q: %w", pattern, err)
+	}
+	return nil
+}
+
+// ValidateRateLimit checks that burst and interval are non-negative and either both zero (disabled)
+// or both strictly positive.
+func ValidateRateLimit(burst int, interval time.Duration) error {
+	if burst < 0 {
+		return fmt.Errorf("rate_burst must be at least 0, got %d", burst)
+	}
+	if interval < 0 {
+		return fmt.Errorf("rate_interval must be non-negative, got %s", interval)
+	}
+	if (burst == 0) != (interval == 0) {
+		return errors.New("rate_burst and rate_interval must both be positive when rate limiting is enabled")
+	}
+	return nil
+}
+
+// ValidateAgentMemory checks that memory is empty, "scratch", or "channel".
+func ValidateAgentMemory(memory string) error {
+	switch memory {
+	case "", "scratch", "channel":
+		return nil
+	default:
+		return fmt.Errorf("must be one of scratch, channel, got %q", memory)
+	}
+}
+
+// ValidateAgentReply checks that reply is empty, "relay", "direct", or "silent".
+func ValidateAgentReply(reply string) error {
+	switch reply {
+	case "", "relay", "direct", "silent":
+		return nil
+	default:
+		return fmt.Errorf("must be one of relay, direct, silent, got %q", reply)
+	}
+}
+
+// ValidateAgentTrigger validates a single trigger configuration on an agent.
+func ValidateAgentTrigger(t AgentTriggerConfig) error {
+	var errs []error
+
+	event := t.EffectiveEvent()
+	switch event {
+	case "":
+		errs = append(errs, errors.New("event is required (must be one of privmsg, join, mode, topic)"))
+	case "privmsg", "join", "mode", "topic":
+	default:
+		errs = append(errs, fmt.Errorf("unsupported event %q (must be one of privmsg, join, mode, topic)", event))
+	}
+
+	if t.Match != "" {
+		if event != "" && event != "privmsg" && event != "topic" {
+			errs = append(errs, fmt.Errorf("match is only supported on privmsg and topic triggers, not %q", event))
+		}
+		if _, err := regexp.Compile(t.Match); err != nil {
+			errs = append(errs, fmt.Errorf("invalid match regexp %q: %w", t.Match, err))
+		}
+	}
+
+	if t.Command != "" {
+		if event != "" && event != "privmsg" {
+			errs = append(errs, fmt.Errorf("command is only supported on privmsg triggers, not %q", event))
+		}
+		if hasSpaceOrControl(t.Command) {
+			errs = append(errs, fmt.Errorf("invalid command %q: cannot contain whitespace or control characters", t.Command))
+		}
+	}
+
+	if event == "privmsg" && t.Match == "" && t.Command == "" && t.Addressed == nil {
+		errs = append(errs, errors.New("privmsg trigger requires at least one of match, command, or addressed"))
+	}
+
+	if t.Mode != "" {
+		if event != "" && event != "mode" {
+			errs = append(errs, fmt.Errorf("mode is only supported on mode triggers, not %q", event))
+		}
+		if err := validateModeFilter(t.Mode); err != nil {
+			errs = append(errs, fmt.Errorf("invalid mode %q: %w", t.Mode, err))
+		}
+	}
+
+	for _, ch := range t.Channels {
+		if ch == "" || hasSpaceOrControl(ch) {
+			errs = append(errs, fmt.Errorf("invalid channel %q: must be non-empty without whitespace or control characters", ch))
+		}
+	}
+
+	for _, mask := range t.From {
+		if err := ValidateHostmask(mask); err != nil {
+			errs = append(errs, fmt.Errorf("invalid from hostmask %q: %w", mask, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func validateModeFilter(mode string) error {
+	if hasSpaceOrControl(mode) {
+		return errors.New("cannot contain whitespace or control characters")
+	}
+	if len(mode) < 2 || (mode[0] != '+' && mode[0] != '-') {
+		return errors.New("must start with + or - followed by at least one mode flag (e.g. +o)")
+	}
+	for i := 1; i < len(mode); i++ {
+		c := mode[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit {
+			return errors.New("mode flags must be ASCII letters or digits")
+		}
+	}
+	return nil
+}
+
+// ValidateAgentConfig validates one configured agent definition.
+func ValidateAgentConfig(a AgentConfig) error {
+	var errs []error
+
+	if err := ValidateAgentName(a.Name); err != nil {
+		errs = append(errs, err)
+	}
+	if a.Model != "" && hasSpaceOrControl(a.Model) {
+		errs = append(errs, fmt.Errorf("invalid model %q: cannot contain whitespace or control characters", a.Model))
+	}
+	if a.ThinkingEffort != "" {
+		if err := ValidateThinkingEffort(a.ThinkingEffort); err != nil {
+			errs = append(errs, fmt.Errorf("invalid thinking_effort: %w", err))
+		}
+	}
+	if err := ValidateMaxTokens(a.MaxTokens); err != nil {
+		errs = append(errs, fmt.Errorf("invalid max_tokens: %w", err))
+	}
+	if a.Temperature != nil {
+		if err := ValidateTemperature(float64(*a.Temperature)); err != nil {
+			errs = append(errs, fmt.Errorf("invalid temperature: %w", err))
+		}
+	}
+	for _, pattern := range a.Tools {
+		if err := ValidateToolPattern(pattern); err != nil {
+			errs = append(errs, fmt.Errorf("invalid tools entry: %w", err))
+		}
+	}
+	if a.Timeout < 0 {
+		errs = append(errs, fmt.Errorf("invalid timeout: must be non-negative, got %s", a.Timeout))
+	}
+	if a.MaxConcurrent < 0 {
+		errs = append(errs, fmt.Errorf("invalid max_concurrent: must be at least 0, got %d", a.MaxConcurrent))
+	}
+	if err := ValidateRateLimit(a.RateBurst, a.RateInterval); err != nil {
+		errs = append(errs, fmt.Errorf("invalid rate limit: %w", err))
+	}
+	if err := ValidateAgentMemory(a.Memory); err != nil {
+		errs = append(errs, fmt.Errorf("invalid memory: %w", err))
+	}
+	if err := ValidateAgentReply(a.Reply); err != nil {
+		errs = append(errs, fmt.Errorf("invalid reply: %w", err))
+	}
+	for i, trig := range a.Triggers {
+		if err := ValidateAgentTrigger(trig); err != nil {
+			errs = append(errs, fmt.Errorf("trigger[%d]: %w", i, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// ValidateAgents validates a slice of agent configurations, including duplicate-name detection.
+func ValidateAgents(agents []AgentConfig) error {
+	var errs []error
+	seen := make(map[string]string, len(agents))
+	for i, a := range agents {
+		label := a.Name
+		if label == "" {
+			label = fmt.Sprintf("#%d", i)
+		}
+		if err := ValidateAgentConfig(a); err != nil {
+			errs = append(errs, fmt.Errorf("agent %q: %w", label, err))
+		}
+		if a.Name != "" {
+			key := strings.ToLower(a.Name)
+			if prev, dup := seen[key]; dup {
+				errs = append(errs, fmt.Errorf("duplicate agent name %q (conflicts with %q)", a.Name, prev))
+			} else {
+				seen[key] = a.Name
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func hasSpaceOrControl(s string) bool {

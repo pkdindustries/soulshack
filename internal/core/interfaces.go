@@ -7,6 +7,7 @@ import (
 
 	"github.com/alexschlessinger/pollytool/artifacts"
 	"github.com/alexschlessinger/pollytool/llm"
+	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/tools"
 
 	"pkdindustries/soulshack/internal/config"
@@ -128,12 +129,29 @@ type LLM interface {
 
 // SubagentSpec is a child agent's full input; the child outlives its turn, so nothing comes from ctx.
 type SubagentSpec struct {
-	// Task is the brief; the child knows nothing else.
+	// Task is the brief; the child knows nothing else unless History is provided.
 	Task string
 	// Label is a short display name.
 	Label string
-	// Tools are allowed names or globs; nil inherits the parent's, minus child-forbidden ones.
+	// Model optionally overrides SubagentModel and cfg.Model.Model.
+	Model string
+	// Prompt optionally replaces the default child system prompt.
+	Prompt string
+	// ThinkingEffort optionally overrides cfg.Model.ThinkingEffort.
+	ThinkingEffort string
+	// MaxTokens optionally (>0) overrides cfg.Model.MaxTokens.
+	MaxTokens int
+	// Temperature optionally (non-nil) overrides cfg.Model.Temperature.
+	Temperature *float32
+	// Tools are allowed names or globs.
 	Tools []string
+	// RestrictTools makes empty Tools fail closed to zero tools; when false and
+	// len(Tools) == 0, the child inherits all child-safe parent tools.
+	RestrictTools bool
+	// Timeout optionally (>0) caps the child agent's execution time.
+	Timeout time.Duration
+	// History optionally supplies prior conversation messages (e.g. for memory: "channel" runs).
+	History []messages.ChatMessage
 	// Registry is the parent's registry the child's tools derive from.
 	Registry *tools.ToolRegistry
 	// Config is the child's snapshot.

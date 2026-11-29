@@ -10,11 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alexschlessinger/pollytool/artifacts"
 	"github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/subagent"
 	"github.com/alexschlessinger/pollytool/tools"
 
+	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 )
 
@@ -30,10 +32,15 @@ Do the task and report the result. Your reply goes to the coordinating agent, no
 // dropping subagent-forbidden and channel-write tools, so callers can reject bad
 // tool requests synchronously before admitting or announcing a child agent.
 func ValidateSubagentTools(parent *tools.ToolRegistry, allow []string) error {
-	if parent == nil {
-		return errors.New("subagent has no tool registry")
-	}
-	_, release, err := childRegistry(parent, allow)
+	return ValidateSubagentToolsRestricted(parent, allow, false)
+}
+
+// ValidateSubagentToolsRestricted validates allow against parent with optional
+// fail-closed restriction: when restrict is true and allow is empty, zero tools
+// are offered (always valid); when allow is non-empty, every pattern must be valid
+// and match at least one child-safe parent tool.
+func ValidateSubagentToolsRestricted(parent *tools.ToolRegistry, allow []string, restrict bool) error {
+	_, _, release, err := childRegistryRestricted(parent, allow, restrict)
 	if err != nil {
 		return err
 	}
@@ -41,14 +48,20 @@ func ValidateSubagentTools(parent *tools.ToolRegistry, allow []string) error {
 	return nil
 }
 
-// RunSubagent runs one child agent to completion on a narrowed registry. It blocks; pass a context not tied to the turn.
+// RunSubagent runs one child agent to completion on a narrowed standalone snapshot registry.
+// It blocks; pass a context not tied to the turn.
 func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (result core.SubagentResult, err error) {
 	cfg := spec.Config
 	if cfg == nil {
 		return core.SubagentResult{}, errors.New("subagent has no configuration")
 	}
-	if spec.Registry == nil {
+	if spec.Registry == nil && !(spec.RestrictTools && len(spec.Tools) == 0) {
 		return core.SubagentResult{}, errors.New("subagent has no tool registry")
+	}
+	if spec.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		defer cancel()
 	}
 
 	logger := subagentLogger(ctx, spec.Label)
@@ -60,31 +73,80 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 		}
 	}()
 
-	registry, release, err := childRegistry(spec.Registry, spec.Tools)
+	registry, disableTools, release, err := childRegistryRestricted(spec.Registry, spec.Tools, spec.RestrictTools)
 	if err != nil {
 		return core.SubagentResult{}, err
 	}
 	defer release()
 
-	agent := CreateAgent(p.client, registry, llm.AgentConfig{
+	// Disable private polly built-ins whenever tools are disabled or explicitly allowlisted.
+	disableBuiltins := disableTools || len(spec.Tools) > 0
+	agentCfg := llm.AgentConfig{
 		MaxIterations: childMaxIterations,
 		ToolTimeout:   cfg.API.Timeout,
-		ArtifactStore: spec.Artifacts,
-	})
+		DisableTools:  disableTools,
+	}
+	if disableBuiltins {
+		agentCfg.Builtins = []string{}
+	} else {
+		agentCfg.ArtifactStore = spec.Artifacts
+	}
+
+	agent := CreateAgent(p.client, registry, agentCfg)
 	defer agent.Close()
 
-	prompt := fmt.Sprintf(childPrompt, cfg.Server.Nick)
-	share := messageShare(cfg.Session.MaxContext, contextFloor(prompt, registry.All()))
-	task, err := boundMessage(ctx, spec.Artifacts, messages.ChatMessage{Role: messages.MessageRoleUser, Content: spec.Task}, share)
+	prompt := strings.TrimSpace(spec.Prompt)
+	if prompt == "" {
+		nick := ""
+		if cfg.Server != nil {
+			nick = cfg.Server.Nick
+		}
+		prompt = fmt.Sprintf(childPrompt, nick)
+	}
+
+	var offeredTools []tools.Tool
+	if !disableTools {
+		offeredTools = registry.All()
+	}
+	includeBuiltins := !disableBuiltins && spec.Artifacts != nil
+	var boundStore artifacts.Store
+	if includeBuiltins {
+		boundStore = spec.Artifacts
+	}
+
+	share := messageShare(cfg.Session.MaxContext, contextFloorFor(prompt, offeredTools, includeBuiltins))
+	task, err := boundMessage(ctx, boundStore, messages.ChatMessage{Role: messages.MessageRoleUser, Content: spec.Task}, share)
 	if err != nil {
 		return core.SubagentResult{}, err
 	}
-	req := NewCompletionRequest(cfg, []messages.ChatMessage{
-		{Role: messages.MessageRoleSystem, Content: prompt},
-		task,
-	}, cfg.Session.MaxContext, registry.All())
+
+	reqMsgs := make([]messages.ChatMessage, 0, len(spec.History)+2)
+	reqMsgs = append(reqMsgs, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
+	reqMsgs = append(reqMsgs, spec.History...)
+	reqMsgs = append(reqMsgs, task)
+
+	req := NewCompletionRequest(cfg, reqMsgs, cfg.Session.MaxContext, offeredTools)
 	if model := childModel(spec); model != "" {
 		req.Model = model
+	}
+	if strings.TrimSpace(spec.ThinkingEffort) != "" {
+		effort, err := llm.ParseThinkingEffort(spec.ThinkingEffort)
+		if err != nil {
+			return core.SubagentResult{}, fmt.Errorf("invalid subagent thinking effort: %w", err)
+		}
+		req.ThinkingEffort = effort
+	}
+	if spec.MaxTokens < 0 {
+		return core.SubagentResult{}, fmt.Errorf("invalid subagent max_tokens: %w", config.ValidateMaxTokens(spec.MaxTokens))
+	}
+	if spec.MaxTokens > 0 {
+		req.MaxTokens = spec.MaxTokens
+	}
+	if spec.Temperature != nil {
+		if err := config.ValidateTemperature(float64(*spec.Temperature)); err != nil {
+			return core.SubagentResult{}, fmt.Errorf("invalid subagent temperature: %w", err)
+		}
+		req.Temperature = llm.Float32Ptr(*spec.Temperature)
 	}
 	req.BaseURL = baseURLForModel(req.Model, cfg.API)
 
@@ -181,46 +243,69 @@ func subagentCallbacks(logger *slog.Logger, verbose bool) *llm.AgentCallbacks {
 	}
 }
 
-// childModel returns the configured subagent model; "" inherits the bot's model.
+// childModel returns spec.Model if set, else cfg.Bot.SubagentModel, else "" (inherit bot model).
 func childModel(spec core.SubagentSpec) string {
-	return spec.Config.Bot.SubagentModel
+	if model := strings.TrimSpace(spec.Model); model != "" {
+		return model
+	}
+	if spec.Config != nil && spec.Config.Bot != nil {
+		return spec.Config.Bot.SubagentModel
+	}
+	return ""
 }
 
-// childRegistry derives a child's tools: polly drops spawn/coordination, we drop channel writes
-// and snapshot the allowed tool set so mid-run /tools add cannot expose new channel-write tools.
-// release leaves the parent and its MCP connections open.
+// childRegistry builds an unrestricted child registry (empty allow inherits child-safe tools).
 func childRegistry(parent *tools.ToolRegistry, allow []string) (*tools.ToolRegistry, func(), error) {
-	inherited := subagent.ChildRegistry(parent, allow)
-	// Children may read the channel, never write to it.
-	channelWrites := core.ChannelWriteTools(inherited)
-	denied := make(map[string]bool, len(channelWrites))
-	for _, name := range channelWrites {
-		denied[name] = true
+	reg, _, release, err := childRegistryRestricted(parent, allow, false)
+	return reg, release, err
+}
+
+// childRegistryRestricted builds a standalone snapshot registry for a child agent:
+//   - when restrict is true and allow is empty, fails closed to an empty registry with disableTools=true;
+//   - otherwise drops polly's subagent-forbidden tools and all channel-write tools, applies allow when
+//     non-empty (still excluding forbidden/channel-write tools even on "*"), and snapshots matching tools
+//     into a standalone ToolRegistry so closing it never closes parent MCP clients and mid-run /tools add
+//     or native built-in markers cannot leak into the child.
+func childRegistryRestricted(parent *tools.ToolRegistry, allow []string, restrict bool) (*tools.ToolRegistry, bool, func(), error) {
+	if restrict && len(allow) == 0 {
+		empty := tools.NewToolRegistry(nil)
+		return empty, true, func() { _ = empty.Close() }, nil
 	}
-	var allowedNames []string
+	if parent == nil {
+		return nil, false, nil, errors.New("subagent has no tool registry")
+	}
+	for _, pattern := range allow {
+		if err := config.ValidateToolPattern(pattern); err != nil {
+			return nil, false, nil, err
+		}
+	}
+
+	inherited := subagent.ChildRegistry(parent, nil)
+	defer inherited.Close()
+
+	var allowedTools []tools.Tool
 	for _, tool := range inherited.All() {
-		if denied[tool.GetName()] || core.IsChannelWriteTool(tool) {
+		if tool == nil {
 			continue
 		}
-		allowedNames = append(allowedNames, tool.GetName())
+		name := tool.GetName()
+		if name == subagent.ToolName || core.IsChannelWriteTool(tool) {
+			continue
+		}
+		if len(allow) > 0 && !matchesAnyToolPattern(allow, name) {
+			continue
+		}
+		allowedTools = append(allowedTools, tool)
 	}
-	var opts []tools.DeriveOption
-	if len(allowedNames) == 0 {
-		opts = append(opts, tools.DenyTools("*"))
-	} else {
-		opts = append(opts, tools.AllowTools(allowedNames...))
-		if len(channelWrites) > 0 {
-			opts = append(opts, tools.DenyTools(channelWrites...))
+
+	snapshot := tools.NewToolRegistry(allowedTools)
+	release := func() { _ = snapshot.Close() }
+
+	if len(allow) > 0 {
+		if err := subagent.CheckChildTools(allow, snapshot, []string{}); err != nil {
+			release()
+			return nil, false, nil, err
 		}
 	}
-	child := inherited.Derive(opts...)
-	release := func() {
-		child.Close()
-		inherited.Close()
-	}
-	if err := subagent.CheckChildTools(allow, child); err != nil {
-		release()
-		return nil, nil, err
-	}
-	return child, release, nil
+	return snapshot, false, release, nil
 }

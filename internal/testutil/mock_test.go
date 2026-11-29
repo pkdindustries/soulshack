@@ -47,10 +47,20 @@ func TestMocksAreRaceFreeUnderConcurrentUse(t *testing.T) {
 				}
 				<-stream.Done
 				_ = model.GetLastRequest()
+				_, _ = model.RunSubagent(context.Background(), core.SubagentSpec{
+					Task:          "work",
+					Label:         "worker",
+					RestrictTools: true,
+				})
+				_, _ = model.GetLastSubagentSpec()
 			}
 		}()
 	}
 	wg.Wait()
+
+	if spec, ok := model.GetLastSubagentSpec(); !ok || spec.Label != "worker" || !spec.RestrictTools {
+		t.Fatalf("unexpected last subagent spec: %+v ok=%v", spec, ok)
+	}
 
 	if sys.LLMUpdateCount() == 0 {
 		t.Fatal("expected MockSystem to observe API config updates")

@@ -74,5 +74,6 @@ func (c *Configuration) Clone() *Configuration {
 		section := *c.API
 		clone.API = &section
 	}
+	clone.Agents = cloneAgents(c.Agents)
 	return &clone
 }

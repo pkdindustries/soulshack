@@ -2,8 +2,10 @@ package llm
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
+	"github.com/alexschlessinger/pollytool/artifacts"
 	"github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/subagent"
@@ -86,6 +88,67 @@ func CompleteWithoutDelegating(turn *core.Turn, msg string) core.CompletionStrea
 	return complete(turn, msg, true, subagent.ToolName)
 }
 
+// CompleteWithoutTools appends msg and streams a reply with zero tools enabled:
+// empty CompletionRequest.Tools, an empty standalone registry, DisableTools=true,
+// and no private built-in tools.
+func CompleteWithoutTools(turn *core.Turn, msg string) core.CompletionStream {
+	return completeWithOptions(turn, msg, nil, turnOptions{
+		restricted:      true,
+		disableTools:    true,
+		disableBuiltins: true,
+	})
+}
+
+// CompleteWithAllowedTools appends msg and streams a reply offering only tools in
+// the registry matching allowPatterns (via path.Match), unconditionally excluding
+// spawn_agent and channel-write tools even when "*" is passed. It fails closed to
+// zero tools (DisableTools=true) when allowPatterns is empty or matches nothing.
+func CompleteWithAllowedTools(turn *core.Turn, msg string, allowPatterns []string) core.CompletionStream {
+	allowed := filterAllowedTools(turn.GetSystem().GetToolRegistry(), allowPatterns)
+	if len(allowed) == 0 {
+		return CompleteWithoutTools(turn, msg)
+	}
+	return completeWithOptions(turn, msg, allowed, turnOptions{
+		restricted:      true,
+		disableBuiltins: true,
+	})
+}
+
+// matchesAnyToolPattern reports whether name matches any non-empty path.Match pattern.
+func matchesAnyToolPattern(patterns []string, name string) bool {
+	for _, pattern := range patterns {
+		if pattern == "" {
+			continue
+		}
+		if matched, err := path.Match(pattern, name); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+// filterAllowedTools selects only registry tools matching allowPatterns while
+// unconditionally excluding spawn_agent and channel-write tools.
+func filterAllowedTools(registry *tools.ToolRegistry, allowPatterns []string) []tools.Tool {
+	if registry == nil || len(allowPatterns) == 0 {
+		return nil
+	}
+	var allowed []tools.Tool
+	for _, tool := range registry.All() {
+		if tool == nil {
+			continue
+		}
+		name := tool.GetName()
+		if name == subagent.ToolName || core.IsChannelWriteTool(tool) {
+			continue
+		}
+		if matchesAnyToolPattern(allowPatterns, name) {
+			allowed = append(allowed, tool)
+		}
+	}
+	return allowed
+}
+
 // Drain replies with every chunk and reports whether the run succeeded with a nonempty reply.
 func Drain(stream core.CompletionStream, reply func(string)) bool {
 	answered := false
@@ -97,8 +160,6 @@ func Drain(stream core.CompletionStream, reply func(string)) bool {
 }
 
 func complete(turn *core.Turn, msg string, denyChannelWrites bool, without ...string) core.CompletionStream {
-	cfg := turn.GetConfig()
-	history := turn.Conversation.Messages()
 	denyChannelWrites = denyChannelWrites || turn.Silent
 
 	denied := make(map[string]bool, len(without))
@@ -133,9 +194,29 @@ func complete(turn *core.Turn, msg string, denyChannelWrites bool, without ...st
 		}
 	}
 
+	restricted := denyChannelWrites || len(deniedList) > 0
+	return completeWithOptions(turn, msg, allTools, turnOptions{
+		denied:     deniedList,
+		restricted: restricted,
+	})
+}
+
+func completeWithOptions(turn *core.Turn, msg string, offeredTools []tools.Tool, opts turnOptions) core.CompletionStream {
+	cfg := turn.GetConfig()
+	history := turn.Conversation.Messages()
+
+	if opts.disableTools {
+		offeredTools = nil
+	}
+	includeBuiltins := !opts.disableTools && !opts.disableBuiltins
+
 	budget := turn.GetSystem().GetMemory().Budget()
-	share := messageShare(budget, contextFloor(cfg.Bot.Prompt, allTools))
-	cmsg, err := boundMessage(turn, turn.Conversation.Artifacts(), messages.ChatMessage{
+	share := messageShare(budget, contextFloorFor(cfg.Bot.Prompt, offeredTools, includeBuiltins))
+	var store artifacts.Store
+	if includeBuiltins {
+		store = turn.Conversation.Artifacts()
+	}
+	cmsg, err := boundMessage(turn, store, messages.ChatMessage{
 		Role:    messages.MessageRoleUser,
 		Content: msg,
 	}, share)
@@ -156,10 +237,9 @@ func complete(turn *core.Turn, msg string, denyChannelWrites bool, without ...st
 	request = append(request, history...)
 	request = append(request, cmsg)
 
-	req := NewCompletionRequest(cfg, request, budget, allTools)
-	restricted := denyChannelWrites || len(deniedList) > 0
+	req := NewCompletionRequest(cfg, request, budget, offeredTools)
 	if pollyLLM, ok := turn.GetSystem().GetLLM().(*PollyLLM); ok {
-		return pollyLLM.chatCompletionStream(turn, req, cfg, deniedList, restricted)
+		return pollyLLM.chatCompletionStream(turn, req, cfg, opts)
 	}
 	return turn.GetSystem().GetLLM().ChatCompletionStream(turn, req)
 }

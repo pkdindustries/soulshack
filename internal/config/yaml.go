@@ -74,6 +74,9 @@ type yamlValues struct {
 	openRouterKey  *string
 	huggingFaceKey *string
 
+	// Agents (in YAML declaration order)
+	agents []AgentConfig
+
 	seen map[string]int // canonical key -> first line number
 }
 
@@ -230,12 +233,17 @@ func (y *yamlValues) parseRootMapping(root *yaml.Node) error {
 					return err
 				}
 				continue
+			case "agents":
+				if err := y.parseAgentsSection(vNode); err != nil {
+					return err
+				}
+				continue
 			}
 		}
 
 		// Handle null or non-mapping values for section-only keys.
 		switch key {
-		case "bot", "session", "api":
+		case "bot", "session", "api", "agents":
 			if isYAMLNull(vNode) {
 				continue
 			}
@@ -644,5 +652,461 @@ func (y *yamlValues) setStringSlice(canonical string, dst *[]string, set *bool, 
 		return nil
 	default:
 		return fmt.Errorf("line %d: %q must be a list of strings", v.Line, canonical)
+	}
+}
+
+func (y *yamlValues) parseAgentsSection(m *yaml.Node) error {
+	if err := y.markSeen("agents", m.Line); err != nil {
+		return err
+	}
+	seenLower := make(map[string]int, len(m.Content)/2)
+	agents := make([]AgentConfig, 0, len(m.Content)/2)
+	for i := 0; i < len(m.Content); i += 2 {
+		kNode, vNode := unwrapAlias(m.Content[i]), unwrapAlias(m.Content[i+1])
+		if kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
+			return fmt.Errorf("line %d: agent name in section \"agents\" must be a string", kNode.Line)
+		}
+		name := kNode.Value
+		lower := strings.ToLower(name)
+		if prev, dup := seenLower[lower]; dup {
+			return fmt.Errorf("line %d: duplicate agent %q (already defined on line %d)", kNode.Line, name, prev)
+		}
+		seenLower[lower] = kNode.Line
+
+		agent, err := parseAgentNode(name, vNode)
+		if err != nil {
+			return err
+		}
+		agents = append(agents, agent)
+	}
+	y.agents = agents
+	return nil
+}
+
+func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
+	agent := AgentConfig{Name: name}
+	if isYAMLNull(m) {
+		return agent, nil
+	}
+	if m.Kind != yaml.MappingNode {
+		return AgentConfig{}, fmt.Errorf("line %d: agent %q must be a mapping", m.Line, name)
+	}
+
+	localSeen := make(map[string]int, len(m.Content)/2)
+	seen := make(map[string]int, len(m.Content)/2)
+	mark := func(canonical string, line int) error {
+		if prev, dup := seen[canonical]; dup {
+			return fmt.Errorf("line %d: duplicate setting %q in agent %q (already set on line %d)", line, canonical, name, prev)
+		}
+		seen[canonical] = line
+		return nil
+	}
+
+	for i := 0; i < len(m.Content); i += 2 {
+		kNode, vNode := unwrapAlias(m.Content[i]), unwrapAlias(m.Content[i+1])
+		if kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
+			return AgentConfig{}, fmt.Errorf("line %d: YAML key in agent %q must be a string", kNode.Line, name)
+		}
+		key := kNode.Value
+		if prev, dup := localSeen[key]; dup {
+			return AgentConfig{}, fmt.Errorf("line %d: duplicate key %q in agent %q (already seen on line %d)", kNode.Line, key, name, prev)
+		}
+		localSeen[key] = kNode.Line
+
+		switch key {
+		case "description":
+			if s, ok, err := decodeOptionalString("description", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("description", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Description = s
+			}
+		case "model":
+			if s, ok, err := decodeOptionalString("model", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("model", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Model = s
+			}
+		case "prompt":
+			if s, ok, err := decodeOptionalString("prompt", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("prompt", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Prompt = s
+			}
+		case "thinking_effort", "thinkingeffort":
+			if s, ok, err := decodeOptionalString("thinking_effort", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("thinking_effort", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.ThinkingEffort = s
+			}
+		case "max_tokens", "maxtokens":
+			if n, ok, err := decodeOptionalInt("max_tokens", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("max_tokens", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.MaxTokens = n
+			}
+		case "temperature":
+			if f, ok, err := decodeOptionalFloat("temperature", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("temperature", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				v := float32(f)
+				agent.Temperature = &v
+			}
+		case "tools":
+			if items, ok, err := decodeOptionalStringSlice("tools", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("tools", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Tools = items
+			}
+		case "timeout":
+			if d, ok, err := decodeOptionalDuration("timeout", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("timeout", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Timeout = d
+			}
+		case "max_concurrent":
+			if n, ok, err := decodeOptionalInt("max_concurrent", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("max_concurrent", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.MaxConcurrent = n
+			}
+		case "rate_limit":
+			if isYAMLNull(vNode) {
+				continue
+			}
+			if prev, dup := seen["rate_limit"]; dup {
+				return AgentConfig{}, fmt.Errorf("line %d: duplicate setting \"rate_limit\" in agent %q (already set on line %d)", kNode.Line, name, prev)
+			}
+			if prev, dup := seen["rate_burst"]; dup {
+				return AgentConfig{}, fmt.Errorf("line %d: \"rate_limit\" conflicts with \"rate_burst\" in agent %q (set on line %d)", kNode.Line, name, prev)
+			}
+			if prev, dup := seen["rate_interval"]; dup {
+				return AgentConfig{}, fmt.Errorf("line %d: \"rate_limit\" conflicts with \"rate_interval\" in agent %q (set on line %d)", kNode.Line, name, prev)
+			}
+			if vNode.Kind != yaml.ScalarNode || vNode.Tag != "!!str" {
+				return AgentConfig{}, fmt.Errorf("line %d: \"rate_limit\" must be a string (e.g. 4/8s)", vNode.Line)
+			}
+			var raw string
+			if err := vNode.Decode(&raw); err != nil {
+				return AgentConfig{}, fmt.Errorf("line %d: invalid string for \"rate_limit\": %w", vNode.Line, err)
+			}
+			burst, interval, err := ParseRateLimit(raw)
+			if err != nil {
+				return AgentConfig{}, fmt.Errorf("line %d: %w", vNode.Line, err)
+			}
+			seen["rate_limit"] = kNode.Line
+			seen["rate_burst"] = kNode.Line
+			seen["rate_interval"] = kNode.Line
+			agent.RateBurst = burst
+			agent.RateInterval = interval
+		case "rate_burst":
+			if n, ok, err := decodeOptionalInt("rate_burst", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if prev, dup := seen["rate_limit"]; dup {
+					return AgentConfig{}, fmt.Errorf("line %d: \"rate_burst\" conflicts with \"rate_limit\" in agent %q (set on line %d)", kNode.Line, name, prev)
+				}
+				if err := mark("rate_burst", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.RateBurst = n
+			}
+		case "rate_interval":
+			if d, ok, err := decodeOptionalDuration("rate_interval", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if prev, dup := seen["rate_limit"]; dup {
+					return AgentConfig{}, fmt.Errorf("line %d: \"rate_interval\" conflicts with \"rate_limit\" in agent %q (set on line %d)", kNode.Line, name, prev)
+				}
+				if err := mark("rate_interval", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.RateInterval = d
+			}
+		case "memory":
+			if s, ok, err := decodeOptionalString("memory", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("memory", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Memory = s
+			}
+		case "reply":
+			if s, ok, err := decodeOptionalString("reply", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("reply", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Reply = s
+			}
+		case "delegate":
+			if b, ok, err := decodeOptionalBool("delegate", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("delegate", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				agent.Delegate = &b
+			}
+		case "triggers":
+			if isYAMLNull(vNode) {
+				continue
+			}
+			if err := mark("triggers", kNode.Line); err != nil {
+				return AgentConfig{}, err
+			}
+			triggers, err := parseAgentTriggersNode(name, vNode)
+			if err != nil {
+				return AgentConfig{}, err
+			}
+			agent.Triggers = triggers
+		default:
+			return AgentConfig{}, fmt.Errorf("line %d: unknown key %q in agent %q", kNode.Line, key, name)
+		}
+	}
+	return agent, nil
+}
+
+func parseAgentTriggersNode(agentName string, v *yaml.Node) ([]AgentTriggerConfig, error) {
+	if isYAMLNull(v) {
+		return nil, nil
+	}
+	if v.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("line %d: \"triggers\" in agent %q must be a list", v.Line, agentName)
+	}
+	triggers := make([]AgentTriggerConfig, 0, len(v.Content))
+	for _, rawElem := range v.Content {
+		elem := unwrapAlias(rawElem)
+		if isYAMLNull(elem) {
+			return nil, fmt.Errorf("line %d: \"triggers\" in agent %q cannot contain null entries", elem.Line, agentName)
+		}
+		if elem.Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("line %d: \"triggers\" entries in agent %q must be mappings", elem.Line, agentName)
+		}
+		trig, err := parseAgentTriggerNode(agentName, elem)
+		if err != nil {
+			return nil, err
+		}
+		triggers = append(triggers, trig)
+	}
+	return triggers, nil
+}
+
+func parseAgentTriggerNode(agentName string, m *yaml.Node) (AgentTriggerConfig, error) {
+	var trig AgentTriggerConfig
+	seen := make(map[string]int, len(m.Content)/2)
+	for i := 0; i < len(m.Content); i += 2 {
+		kNode, vNode := unwrapAlias(m.Content[i]), unwrapAlias(m.Content[i+1])
+		if kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
+			return AgentTriggerConfig{}, fmt.Errorf("line %d: YAML key in trigger for agent %q must be a string", kNode.Line, agentName)
+		}
+		key := kNode.Value
+		if prev, dup := seen[key]; dup {
+			return AgentTriggerConfig{}, fmt.Errorf("line %d: duplicate key %q in trigger for agent %q (already seen on line %d)", kNode.Line, key, agentName, prev)
+		}
+		seen[key] = kNode.Line
+
+		switch key {
+		case "event":
+			if s, ok, err := decodeOptionalString("event", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Event = s
+			}
+		case "match":
+			if s, ok, err := decodeOptionalString("match", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Match = s
+			}
+		case "command":
+			if s, ok, err := decodeOptionalString("command", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Command = s
+			}
+		case "addressed":
+			if b, ok, err := decodeOptionalBool("addressed", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Addressed = &b
+			}
+		case "private":
+			if b, ok, err := decodeOptionalBool("private", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Private = &b
+			}
+		case "channels":
+			if items, ok, err := decodeOptionalStringSlice("channels", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Channels = items
+			}
+		case "from":
+			if items, ok, err := decodeOptionalStringSlice("from", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.From = items
+			}
+		case "mode":
+			if s, ok, err := decodeOptionalString("mode", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Mode = s
+			}
+		case "target_self":
+			if b, ok, err := decodeOptionalBool("target_self", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.TargetSelf = b
+			}
+		case "fallthrough":
+			if b, ok, err := decodeOptionalBool("fallthrough", vNode); err != nil {
+				return AgentTriggerConfig{}, err
+			} else if ok {
+				trig.Fallthrough = b
+			}
+		default:
+			return AgentTriggerConfig{}, fmt.Errorf("line %d: unknown key %q in trigger for agent %q", kNode.Line, key, agentName)
+		}
+	}
+	return trig, nil
+}
+
+func decodeOptionalString(field string, v *yaml.Node) (string, bool, error) {
+	if isYAMLNull(v) {
+		return "", false, nil
+	}
+	if v.Kind != yaml.ScalarNode {
+		return "", false, fmt.Errorf("line %d: %q must be a scalar string", v.Line, field)
+	}
+	var s string
+	if err := v.Decode(&s); err != nil {
+		return "", false, fmt.Errorf("line %d: invalid string for %q: %w", v.Line, field, err)
+	}
+	return s, true, nil
+}
+
+func decodeOptionalBool(field string, v *yaml.Node) (bool, bool, error) {
+	if isYAMLNull(v) {
+		return false, false, nil
+	}
+	if v.Kind != yaml.ScalarNode || v.Tag != "!!bool" {
+		return false, false, fmt.Errorf("line %d: %q must be a boolean", v.Line, field)
+	}
+	var b bool
+	if err := v.Decode(&b); err != nil {
+		return false, false, fmt.Errorf("line %d: invalid boolean for %q: %w", v.Line, field, err)
+	}
+	return b, true, nil
+}
+
+func decodeOptionalInt(field string, v *yaml.Node) (int, bool, error) {
+	if isYAMLNull(v) {
+		return 0, false, nil
+	}
+	if v.Kind != yaml.ScalarNode || v.Tag != "!!int" {
+		return 0, false, fmt.Errorf("line %d: %q must be an integer", v.Line, field)
+	}
+	var n int
+	if err := v.Decode(&n); err != nil {
+		return 0, false, fmt.Errorf("line %d: invalid integer for %q: %w", v.Line, field, err)
+	}
+	return n, true, nil
+}
+
+func decodeOptionalFloat(field string, v *yaml.Node) (float64, bool, error) {
+	if isYAMLNull(v) {
+		return 0, false, nil
+	}
+	if v.Kind != yaml.ScalarNode || (v.Tag != "!!float" && v.Tag != "!!int") {
+		return 0, false, fmt.Errorf("line %d: %q must be a number", v.Line, field)
+	}
+	var f float64
+	if err := v.Decode(&f); err != nil {
+		return 0, false, fmt.Errorf("line %d: invalid number for %q: %w", v.Line, field, err)
+	}
+	return f, true, nil
+}
+
+func decodeOptionalDuration(field string, v *yaml.Node) (time.Duration, bool, error) {
+	if isYAMLNull(v) {
+		return 0, false, nil
+	}
+	if v.Kind != yaml.ScalarNode {
+		return 0, false, fmt.Errorf("line %d: %q must be a duration", v.Line, field)
+	}
+	if v.Tag == "!!int" && v.Value == "0" {
+		return 0, true, nil
+	}
+	if v.Tag != "!!str" {
+		return 0, false, fmt.Errorf("line %d: %q must be a duration string (e.g. 10m, 5s, 0s)", v.Line, field)
+	}
+	d, err := time.ParseDuration(v.Value)
+	if err != nil {
+		return 0, false, fmt.Errorf("line %d: invalid duration for %q: %w", v.Line, field, err)
+	}
+	return d, true, nil
+}
+
+func decodeOptionalStringSlice(field string, v *yaml.Node) ([]string, bool, error) {
+	if isYAMLNull(v) {
+		return nil, false, nil
+	}
+	switch v.Kind {
+	case yaml.SequenceNode:
+		items := make([]string, 0, len(v.Content))
+		for _, rawElem := range v.Content {
+			elem := unwrapAlias(rawElem)
+			if isYAMLNull(elem) {
+				return nil, false, fmt.Errorf("line %d: %q cannot contain null entries", elem.Line, field)
+			}
+			if elem.Kind != yaml.ScalarNode {
+				return nil, false, fmt.Errorf("line %d: %q entries must be strings", elem.Line, field)
+			}
+			var s string
+			if err := elem.Decode(&s); err != nil {
+				return nil, false, fmt.Errorf("line %d: invalid entry in %q: %w", elem.Line, field, err)
+			}
+			items = append(items, s)
+		}
+		return items, true, nil
+	case yaml.ScalarNode:
+		var s string
+		if err := v.Decode(&s); err != nil {
+			return nil, false, fmt.Errorf("line %d: invalid value for %q: %w", v.Line, field, err)
+		}
+		return []string{s}, true, nil
+	default:
+		return nil, false, fmt.Errorf("line %d: %q must be a list of strings", v.Line, field)
 	}
 }

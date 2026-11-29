@@ -15,6 +15,7 @@ type Configuration struct {
 	Model   *ModelConfig
 	Session *SessionConfig
 	API     *APIConfig
+	Agents  []AgentConfig
 }
 
 type ServerConfig struct {
@@ -261,6 +262,7 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 			OpenRouterKey:  resolveString(c, "openrouterkey", y.openRouterKey),
 			HuggingFaceKey: resolveString(c, "huggingfacekey", y.huggingFaceKey),
 		},
+		Agents: cloneAgents(y.agents),
 	}
 
 	if err := cfg.Validate(); err != nil {

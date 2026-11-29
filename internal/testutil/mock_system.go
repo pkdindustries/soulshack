@@ -27,7 +27,8 @@ type MockLLM struct {
 	LastRequest *llm.CompletionRequest // Captured by ChatCompletionStream; use GetLastRequest() concurrently
 
 	// Subagent backs RunSubagent; nil returns a fixed reply.
-	Subagent func(context.Context, core.SubagentSpec) (core.SubagentResult, error)
+	Subagent         func(context.Context, core.SubagentSpec) (core.SubagentResult, error)
+	lastSubagentSpec *core.SubagentSpec
 }
 
 // GetLastRequest returns the most recently captured CompletionRequest safely.
@@ -37,9 +38,21 @@ func (m *MockLLM) GetLastRequest() *llm.CompletionRequest {
 	return m.LastRequest
 }
 
+// GetLastSubagentSpec returns the most recently captured SubagentSpec safely.
+func (m *MockLLM) GetLastSubagentSpec() (core.SubagentSpec, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastSubagentSpec == nil {
+		return core.SubagentSpec{}, false
+	}
+	return *m.lastSubagentSpec, true
+}
+
 // RunSubagent implements core.LLM.
 func (m *MockLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (core.SubagentResult, error) {
 	m.mu.Lock()
+	cp := spec
+	m.lastSubagentSpec = &cp
 	fn := m.Subagent
 	m.mu.Unlock()
 	if fn != nil {
