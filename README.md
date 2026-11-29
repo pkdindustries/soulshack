@@ -204,7 +204,7 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 
 `--urlwatcher` ignores private messages, runs unprivileged in the channel's conversation, is concurrency-bounded, and cannot spawn child agents. `--urlwatchersilent` runs unqueued on a scratch conversation, withholds channel-acting IRC tools, and discards the result.
 
-`--opwatcher` sends the MODE event to the model as `(nick:alice) MODE #channel +o soulshack` in the channel's conversation without allowing subagent spawning.
+`--opwatcher` sends the MODE event to the model as `(nick:alice) MODE #channel +o soulshack` in the channel's conversation with zero tools enabled (`CompleteWithoutTools`). Join greetings (`--greeting`) likewise run unprivileged with zero tools enabled.
 
 ### YAML Configuration
 
@@ -319,20 +319,75 @@ Run with: `./soulshack --config config.yml`
 | `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `maxtokens`, `thinkingeffort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `urlwatcher`, `urlwatchersilent`, `opwatcher`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings) |
 | `/get <key>` | No | Get a config parameter (API keys are masked) |
 | `/stats` | No | Show conversation statistics (read-only snapshot) |
-| `/clear` | Yes | Clear the current conversation |
-| `/agents` | No | List child agents still working for this conversation (only registered when `--subagents` is enabled) |
+| `/clear` | Yes | Clear the current conversation and cancel any active agents for it |
+| `/agents` | No | List active agents for this conversation and any configured YAML agents (registered when `--subagents` is enabled or `agents:` is configured) |
 
 Admin masks must use full `nick!user@host` format and match case-insensitively (`*` and `?` are wildcards; all other characters are literal). Runtime admin changes last until restart.
 
-## Subagents
+## Subagents & Configured Agents
 
-`--subagents` offers the model `spawn_agent`, which runs a task in a background child agent.
+Soulshack runs background agents through a unified unprivileged runner (`subagents.Launch`), supporting both **YAML-configured agents** (event triggers and delegation presets) and **parameterized `spawn_agent` delegation**.
 
--   The spawning turn ends at once; the child's report returns as a new unprivileged turn and the bot answers it. If the conversation has expired, the report is posted as is.
--   A child sees only its brief. It inherits the bot's loaded tools except channel-acting IRC tools, and cannot spawn. Report turns cannot spawn either.
--   `list_agents` (for the model) and `/agents` list running children for the current conversation; other conversations' children are counted, not named.
--   Anyone can trigger a spawn. Over `--subagentmax`/`--subagentmaxperchat`, the model is told to wait.
--   Children always run on `--subagentmodel` (or the bot's model when unset).
+### YAML `agents:` Configuration
+
+Define named agents under the top-level `agents:` mapping in your YAML config (declaration order sets trigger priority):
+
+```yaml
+agents:
+  url-watcher:
+    description: "Summarize shared URLs"
+    model: "anthropic/claude-haiku-4-5"
+    prompt: "Summarize the linked page in one concise IRC line."
+    tools: ["fetch__*"]        # empty/omitted = zero tools (fail-closed)
+    timeout: "45s"
+    max_concurrent: 2          # per-agent concurrency cap (default 4)
+    rate_limit: "4/10s"        # token bucket <burst>/<interval> (default 4/2s)
+    memory: "channel"          # scratch (default) | channel
+    reply: "direct"            # relay (default) | direct | silent
+    delegate: false            # nil/true allows spawn_agent(agent="name")
+    triggers:
+      - event: "privmsg"       # privmsg | join | mode | topic
+        match: "^https?://[^\\s]+"
+        addressed: false       # optional: true | false
+        private: false         # optional: default false (channel-only)
+        channels: ["#soulshack"]
+        from: ["*!*@trusted.host"]
+        fallthrough: false     # true lets later agents/behaviors also run
+
+  researcher:
+    description: "Deep background research"
+    thinking_effort: "medium"
+    tools: ["fetch__*", "search__*"]
+    timeout: "3m"
+    memory: "scratch"
+    reply: "relay"
+    triggers:
+      - command: "!research"   # prefix token; trailing text becomes the task
+```
+
+-   **Triggers**:
+    -   `privmsg` (inferred when `command`, `match`, or `addressed` is set): matches `!command` prefix tokens (stripping bot nick addressing when addressed, passing trailing arguments as the task) and/or Go regular expressions (`match`).
+    -   `topic`: matches channel topic changes (with optional `match` regexp).
+    -   `join`: matches channel joins (optional `target_self: true` matches the bot's own live case-folded nick).
+    -   `mode`: matches channel mode changes (optional `mode: "+o"` flag filter and `target_self: true`).
+    -   Common filters: `channels` (case-folded allowlist), `from` (fail-closed `nick!user@host` allowlist), `private` (channel-only unless `true`), `addressed` (`true`/`false`), and `fallthrough: true` (continue dispatching later behaviors after launching).
+-   **Memory modes (`memory`)**:
+    -   `scratch` *(default)*: isolated run with no prior channel transcript.
+    -   `channel`: takes a lock-free read-only snapshot of recent channel history before starting the child, and for `direct`/`silent` replies appends the task and agent reply back into channel memory.
+-   **Reply modes (`reply`)**:
+    -   `relay` *(default)*: delivers the child's report back into the channel conversation for a **zero-tool** relay turn (`CompleteWithoutTools`); if the conversation expired or relay fails, falls back to bounded verbatim output.
+    -   `direct`: sends the child's text directly to IRC using bounded chunking with no relay LLM call.
+    -   `silent`: emits no IRC reply or error action (records into channel memory if `memory: "channel"`, otherwise discards quietly).
+-   **Lifecycle**: Configured YAML agents are tracked by the shared agent `Tracker` even when `--subagents` is `false`, so `/agents` lists them, `/clear` cancels active runs for that conversation, and graceful shutdown drains them cleanly.
+
+### Parameterized `spawn_agent` (`--subagents`)
+
+When `--subagents` is enabled, the model receives `spawn_agent` and `list_agents`:
+
+-   **Named presets**: pass `agent: "<name>"` to delegate to any configured YAML agent with `delegate` unset or `true` (delegatable presets and descriptions are automatically listed in `spawn_agent`'s tool description). Passing `tools` alongside `agent` can only **narrow** the preset's allowlist—any pattern that would grant tools outside the preset is rejected.
+-   **Ad-hoc parameters**: the model can also configure spawns directly (with or without `agent`) using optional `label`, `tools`, `model`, `prompt`, `timeout` (clamped to `--subagenttimeout`, or `--apitimeout` when unset), `reply` (`relay`|`direct`|`silent`), `memory` (`scratch`|`channel`), and `thinking_effort`.
+-   **Isolation & limits**: omitting `tools` on an ad-hoc spawn inherits child-safe loaded tools (excluding `spawn_agent`, `list_agents`, and channel-write IRC tools); passing explicit `tools` (or using a YAML preset) restricts the child to a standalone snapshot of only those matching child-safe tools (with empty allowlists failing closed to zero tools). Over `--subagentmax`/`--subagentmaxperchat`, the spawn is refused.
+-   **Zero-tool delivery**: report relay turns (`deliver`), `--opwatcher`, and `--greeting` (`JoinBehavior`) all run unprivileged with zero tools (`CompleteWithoutTools`).
 
 ## Built-in Tools
 
@@ -356,7 +411,7 @@ Soulshack ships with hardened defaults:
 2.  **Sandboxed Tool Execution by Default**: `--sandbox` defaults to **`true`** (disable explicitly with `--sandbox=false`, `sandbox: false` in YAML, or `SOULSHACK_SANDBOX=false`). All shell scripts, the built-in `bash` tool, and MCP servers run inside a platform sandbox.
 3.  **Startup Sandbox Probing**: When `--sandbox` is enabled, soulshack verifies the platform backend exists and runs a startup probe (`sandbox.Probe`) to confirm commands can actually execute inside the sandbox; if unavailable or blocked, startup fails fast with an actionable error.
 4.  **Environment Secret Scrubbing**: After configuration is loaded at startup and before any tool `--schema` discovery or subprocess launch, soulshack scrubs all `SOULSHACK_*` environment variables (API keys, `SOULSHACK_SASLPASS`, `SOULSHACK_CHANNELKEY`, etc.) from the process environment so tool subprocesses cannot read them — whether `--sandbox` is `true` or `false`.
-5.  **Unprivileged Background Turns**: Passive URL analysis and background subagent report turns execute with admin privileges stripped (`UnprivilegedBackground` / `WithoutAdmin`). Passive and child turns cannot spawn subagents, and silent URL / child turns withhold channel-acting IRC tools.
+5.  **Unprivileged Background & Zero-Tool Passive Turns**: Passive URL analysis, YAML-triggered agents, and background subagent execution/delivery all run with admin privileges stripped (`UnprivilegedBackground` / `WithoutAdmin`). Subagent report relay turns (`deliver`), `OpBehavior`, and `JoinBehavior` execute with zero tools (`CompleteWithoutTools`), and YAML agents default fail-closed to zero tools unless explicitly allowlisted (and `spawn_agent` with a named preset can only narrow—never widen—its tool allowlist).
 
 ### Sandbox Details
 

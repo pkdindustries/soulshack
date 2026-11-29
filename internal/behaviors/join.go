@@ -44,6 +44,6 @@ func (b *JoinBehavior) Execute(ctx irc.ChatContextInterface, event *girc.Event) 
 		if turn.Conversation.Len() > 0 {
 			return
 		}
-		observe(turn, turn.GetConfig().Bot.Greeting, false)
+		observeWithoutTools(turn, turn.GetConfig().Bot.Greeting, false)
 	}, nil)
 }

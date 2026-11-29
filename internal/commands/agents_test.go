@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
@@ -64,4 +65,37 @@ func TestAgentsCommand(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("configured YAML agents summarized without leaking other chats", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+			c.Agents = []config.AgentConfig{
+				{Name: "url-watcher"},
+				{Name: "researcher"},
+			}
+		})
+		sys.Agents = fakeAgents{
+			{Label: "secret errand", Conversation: "#other", Source: "carol", Started: time.Now()},
+		}
+		ctx := mocktest.NewTurnContext(t, sys, "#test")
+
+		(&AgentsCommand{}).Execute(ctx.Turn())
+
+		if ctx.ReplyCount() != 1 {
+			t.Fatalf("expected one reply, got %q", ctx.AllReplies())
+		}
+		reply := ctx.LastReply()
+		for _, want := range []string{
+			"No agents are working for this conversation",
+			"1 agent is working for another conversation",
+			"Configured: url-watcher, researcher.",
+		} {
+			if !strings.Contains(reply, want) {
+				t.Errorf("reply %q missing %q", reply, want)
+			}
+		}
+		if strings.Contains(reply, "secret errand") || strings.Contains(reply, "#other") {
+			t.Errorf("reply %q leaked other conversation info", reply)
+		}
+	})
 }

@@ -48,7 +48,7 @@ func (b *OpBehavior) Check(ctx irc.ChatContextInterface, event *girc.Event) bool
 func (b *OpBehavior) Execute(ctx irc.ChatContextInterface, event *girc.Event) {
 	unpriv := ctx.WithoutAdmin()
 	_ = core.WithConversation(unpriv, "op", func(turn *core.Turn) {
-		observe(turn, fmt.Sprintf("(nick:%s) %s %s", turn.GetSource(), event.Command, strings.Join(event.Params, " ")), false)
+		observeWithoutTools(turn, fmt.Sprintf("(nick:%s) %s %s", turn.GetSource(), event.Command, strings.Join(event.Params, " ")), false)
 	}, nil)
 }
 

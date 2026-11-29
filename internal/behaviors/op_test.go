@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/alexschlessinger/pollytool/messages"
-	"github.com/alexschlessinger/pollytool/subagent"
+	"github.com/alexschlessinger/pollytool/tools"
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/core"
@@ -118,6 +118,7 @@ func TestOpBehavior_CannotDelegateAndIsUnprivileged(t *testing.T) {
 	inspector := &adminInspectingLLM{MockLLM: mocktest.MockLLM{Responses: []string{"thanks"}}}
 	sys.LLM = inspector
 	subagents.Register(sys.ToolRegistry, subagents.NewTracker())
+	sys.ToolRegistry.Register(&tools.Func{Name: "search", Desc: "search"})
 
 	cfg := mocktest.DefaultTestConfig()
 	cfg.Bot.OpWatcher = true
@@ -130,10 +131,8 @@ func TestOpBehavior_CannotDelegateAndIsUnprivileged(t *testing.T) {
 	if req == nil {
 		t.Fatal("op behavior did not call LLM")
 	}
-	for _, tool := range req.Tools {
-		if tool.GetName() == subagent.ToolName {
-			t.Fatal("op behavior must not be offered spawn_agent")
-		}
+	if len(req.Tools) != 0 {
+		t.Fatalf("op behavior must run with zero tools, got %v", req.Tools)
 	}
 	inspector.mu.Lock()
 	defer inspector.mu.Unlock()

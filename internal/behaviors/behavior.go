@@ -21,6 +21,12 @@ type Behavior interface {
 	Execute(ctx irc.ChatContextInterface, event *girc.Event)
 }
 
+// FallthroughBehavior is an optional interface that a Behavior may implement to
+// allow subsequent registered behaviors to also process an event after it executes.
+type FallthroughBehavior interface {
+	ShouldFallthrough(ctx irc.ChatContextInterface, event *girc.Event) bool
+}
+
 // Registry manages behavior registration and dispatch.
 type Registry struct {
 	behaviors map[string][]Behavior // event type -> behaviors
@@ -47,27 +53,39 @@ func (r *Registry) Handles(event string) bool {
 }
 
 // Process routes an event to registered behaviors, runs Check, and if true runs Execute.
-// Returns true after the first matching behavior executes (first-match-wins).
+// Stops after the first matching behavior unless it implements FallthroughBehavior and
+// ShouldFallthrough returns true.
 func (r *Registry) Process(ctx irc.ChatContextInterface, event *girc.Event) bool {
 	behaviors, ok := r.behaviors[event.Command]
 	if !ok {
 		return false
 	}
 
+	matched := false
 	for _, b := range behaviors {
 		if b.Check(ctx, event) {
+			matched = true
 			ctx.GetLogger().Info("behavior_executing", "behavior", b.Name())
 			b.Execute(ctx, event)
+			if fb, ok := b.(FallthroughBehavior); ok && fb.ShouldFallthrough(ctx, event) {
+				continue
+			}
 			return true
 		}
 	}
-	return false
+	return matched
 }
 
 // observe runs a completion for unrequested/passive turns; it cannot delegate.
 func observe(turn *core.Turn, prompt string, silent bool) {
 	turn.Silent = silent
 	llm.Drain(llm.CompleteWithoutDelegating(turn, prompt), turn.Reply)
+}
+
+// observeWithoutTools runs a passive completion with zero tools enabled.
+func observeWithoutTools(turn *core.Turn, prompt string, silent bool) {
+	turn.Silent = silent
+	llm.Drain(llm.CompleteWithoutTools(turn, prompt), turn.Reply)
 }
 
 // dispatch runs stateless commands immediately, rejects unauthorized admin commands

@@ -136,6 +136,65 @@ tool:
 # Multi-server configs: use config.json#servername to select a specific server
 
 # ============================================================================
+# AGENTS (YAML TRIGGERS & DELEGATION PRESETS)
+# ============================================================================
+#
+# Configure specialized agents that react to IRC events (privmsg, join, mode,
+# topic) and/or act as named presets for spawn_agent (when subagents: true).
+# Omitting "tools" gives an agent ZERO tools (fail-closed); allowlists support
+# exact names and path.Match globs (channel-write IRC tools and spawn_agent are
+# always excluded).
+#
+# agents:
+#   url-watcher:
+#     description: "Summarize shared URLs in channel"
+#     model: "anthropic/claude-haiku-4-5"
+#     prompt: "Summarize the linked page in one short IRC line with no markdown."
+#     tools:
+#       - "fetch__*"
+#     timeout: "45s"
+#     max_concurrent: 2
+#     rate_limit: "4/10s"
+#     memory: "channel"          # scratch (default) | channel
+#     reply: "direct"            # relay (default) | direct | silent
+#     delegate: false            # trigger-only; cannot be called via spawn_agent
+#     triggers:
+#       - event: "privmsg"
+#         match: "^https?://[^\\s]+"
+#         addressed: false
+#
+#   github-pr:
+#     description: "Summarize GitHub pull request links"
+#     model: "anthropic/claude-sonnet-4-5-20250929"
+#     prompt: "Inspect the referenced pull request and summarize status, author, and diff in 1-2 IRC lines."
+#     tools:
+#       - "github__get_pull_request"
+#       - "github__list_pull_request_files"
+#     timeout: "60s"
+#     memory: "scratch"
+#     reply: "direct"
+#     triggers:
+#       - event: "privmsg"
+#         match: "https://github\\.com/[^/]+/[^/]+/pull/[0-9]+"
+#         fallthrough: true      # still let later behaviors/chat handle the message
+#
+#   researcher:
+#     description: "Deep multi-step web and codebase research"
+#     model: "anthropic/claude-sonnet-4-5-20250929"
+#     thinking_effort: "medium"
+#     prompt: "Investigate the topic thoroughly using your allowed tools and return concise findings."
+#     tools:
+#       - "fetch__*"
+#       - "search__*"
+#     timeout: "3m"
+#     memory: "scratch"
+#     reply: "relay"
+#     delegate: true             # usable via spawn_agent(agent="researcher", ...)
+#     triggers:
+#       - command: "!research"
+#         channels: ["#soulshack"]
+
+# ============================================================================
 # DEBUGGING
 # ============================================================================
 

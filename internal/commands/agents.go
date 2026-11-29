@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	"pkdindustries/soulshack/internal/core"
@@ -20,5 +22,13 @@ func (c *AgentsCommand) Execute(turn core.ChatContextInterface) {
 		return
 	}
 
-	turn.Reply(subagents.Report(agents, turn.GetConversationKey(), time.Now()))
+	report := subagents.Report(agents, turn.GetConversationKey(), time.Now())
+	if cfg := turn.GetConfig(); cfg != nil && len(cfg.Agents) > 0 {
+		names := make([]string, len(cfg.Agents))
+		for i, agent := range cfg.Agents {
+			names[i] = agent.Name
+		}
+		report += fmt.Sprintf(" Configured: %s.", strings.Join(names, ", "))
+	}
+	turn.Reply(report)
 }

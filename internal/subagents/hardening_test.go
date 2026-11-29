@@ -121,16 +121,8 @@ func TestSubagentAndDeliveryStripAdminPrivilegesAndChannelWriteTools(t *testing.
 	if req == nil {
 		t.Fatal("delivery did not invoke completion")
 	}
-	for _, denied := range []string{
-		subagent.ToolName, "irc__op", "irc__kick", "irc__ban",
-		"irc__mode_set", "irc__topic", "irc__invite", "irc__action",
-	} {
-		if offers(req.Tools, denied) {
-			t.Errorf("delivery turn was offered privileged/write tool %s", denied)
-		}
-	}
-	if !offers(req.Tools, "search") || !offers(req.Tools, "irc__names") {
-		t.Errorf("delivery turn unexpectedly dropped read-only tools: %v", req.Tools)
+	if len(req.Tools) != 0 {
+		t.Errorf("delivery turn must offer zero tools, got %v", req.Tools)
 	}
 }
 

@@ -270,16 +270,25 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 	irc.RegisterIRCTools(s.Tools)
 
 	// Fixed at startup: a tool can't be withdrawn from a running turn.
-	if c.Bot.Subagents {
+	// Instantiate the Tracker whenever either spawn_agent subagents or YAML agents are configured
+	// so /agents, /clear cancellation, and shutdown draining cover all background agents.
+	if c.Bot.Subagents || len(c.Agents) > 0 {
 		tracker := subagents.NewTracker()
 		s.Agents = tracker
-		subagents.Register(s.Tools, tracker)
-		slog.Info("subagents_enabled",
-			"model", c.Bot.SubagentModel,
-			"timeout", c.Bot.SubagentTimeout,
-			"max", c.Bot.SubagentMax,
-			"max_per_chat", c.Bot.SubagentMaxPerChat,
-		)
+		if c.Bot.Subagents {
+			subagents.Register(s.Tools, tracker, c.Agents...)
+			slog.Info("subagents_enabled",
+				"model", c.Bot.SubagentModel,
+				"timeout", c.Bot.SubagentTimeout,
+				"max", c.Bot.SubagentMax,
+				"max_per_chat", c.Bot.SubagentMaxPerChat,
+				"configured_agents", len(c.Agents),
+			)
+		} else {
+			slog.Info("agents_enabled",
+				"configured_agents", len(c.Agents),
+			)
+		}
 	}
 
 	// Load all tools from configuration (polly now handles native, shell, and MCP tools)

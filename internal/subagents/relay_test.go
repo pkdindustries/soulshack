@@ -58,7 +58,7 @@ func TestFailedPollyRelayDeliversChildReport(t *testing.T) {
 				c.API.OpenAIKey = "test"
 				c.API.Timeout = time.Second
 				if failure == "context limit" {
-					c.Bot.Prompt = strings.Repeat("a", 8000)
+					c.Bot.Prompt = strings.Repeat("a", 12000)
 				}
 			})
 			if failure == "context limit" {

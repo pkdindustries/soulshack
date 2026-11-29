@@ -29,10 +29,12 @@ flowchart TD
     bot --> subagents["internal/subagents"]
 
     behaviors --> commands
+    behaviors --> config
     behaviors --> core
     behaviors --> irc
     behaviors --> llm
     behaviors --> memory
+    behaviors --> subagents
 
     commands --> config
     commands --> core
@@ -40,6 +42,7 @@ flowchart TD
     commands --> llm
     commands --> subagents
 
+    subagents --> config
     subagents --> core
     subagents --> llm
     subagents --> memory
@@ -69,21 +72,23 @@ Key architectural boundaries:
 1.  **Event Reception & Tracking**: A single `ALL_EVENTS` handler registered with `girc` checks `behaviorRegistry.Handles(e.Command)` and immediately dispatches matching events into `sys.Go(...)`. Dispatching synchronously into `sys.Go` ensures every active event handler is registered on `System`'s wait group before `girc` returns, eliminating shutdown drain races.
 2.  **Panic Recovery**: Both `girc.Config.RecoverFunc` (for `girc` handlers) and a per-handler `defer recover()` inside `sys.Go` catch panics and log them with full stack traces so a fault in one event never crashes the bot process.
 3.  **Context Creation**: `irc.NewChatContext` pins a request-level configuration snapshot, creates a request-scoped logger (`request_id`, `channel`, `source`), and cancels when either the bot run context or `System`'s close context cancels.
-4.  **Behavior Dispatch**: `behaviors.Registry.Process` iterates registered behaviors for the event command. First behavior whose `Check()` returns `true` wins and runs `Execute()`.
+4.  **Behavior Dispatch**: `behaviors.Registry.Process` iterates registered behaviors for the event command. First behavior whose `Check()` returns `true` runs `Execute()`. Dispatch stops there unless the behavior implements the optional `FallthroughBehavior` interface and `ShouldFallthrough()` returns `true`, in which case later matching behaviors also execute.
 5.  **Execution**:
+    -   **Configured YAML agents (`AgentBehavior`)**: stateless, race-free trigger matching over `privmsg`/`join`/`mode`/`topic` (with `command`, `match`, `channels`, `from`, `private`, `addressed`, `mode`, `target_self`, and `fallthrough` filters), bounded by a per-agent concurrency semaphore and token-bucket rate limiter, launching via `subagents.Launch` with `RestrictTools: true` (empty `tools:` = zero tools).
     -   **Commands** (via `AddressedBehavior` / `NonAddressedBehavior`) check admin permissions before leasing any conversation, then dispatch stateless commands directly or lease a conversation turn for conversation commands and LLM completions.
-    -   **Passive behaviors** (`URLBehavior`, `OpBehavior`, `JoinBehavior`) run non-delegating completions (`llm.CompleteWithoutDelegating`). `URLBehavior` ignores PMs, runs unprivileged via `UnprivilegedBackground`, and bounds concurrent work via `sys.Go`.
+    -   **Passive behaviors**: `OpBehavior` and `JoinBehavior` run unprivileged with **zero tools** (`llm.CompleteWithoutTools`). `URLBehavior` remains backward-compatible for `--urlwatcher` / `--urlwatchersilent`, ignoring PMs, running unprivileged via `UnprivilegedBackground`, and bounding concurrent work via `sys.Go`.
     -   **Lifecycle behaviors** (`Connected`, `NickError`, `ChannelError`) handle channel joins and IRC connection error handling.
 
 ### Behavior Priority
 
-Registration order in `internal/bot/run.go` determines priority (first-match-wins):
+Registration order in `internal/bot/run.go` determines priority (first-match-wins unless `FallthroughBehavior` continues):
 
 1.  Lifecycle: `Connected`, `NickError`, `ChannelError`
-2.  Passive: `URL`, `Op`, `Join`
-3.  Chat: `Addressed`, `NonAddressed`
+2.  Configured YAML agents (`AgentBehavior`), in YAML declaration order (for agents with triggers)
+3.  Built-in passive watchers: `URL`, `Op`, `Join`
+4.  Chat fallback: `Addressed`, `NonAddressed`
 
-For example, a non-addressed channel message containing a URL is handled by `URLBehavior` rather than `NonAddressedBehavior`, while private messages bypass `URLBehavior` and go straight to chat/command handling.
+For example, a YAML agent with `command: "!research"` handles `!research ...` before `NonAddressedBehavior`, while a YAML agent with `fallthrough: true` launches its background task and still lets subsequent YAML agents or chat behaviors process the event.
 
 ### Reconnect Loop & Graceful Shutdown
 
@@ -134,7 +139,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 -   `Config` (`config.Store`): lock-free snapshots for readers; `UpdateConfig` atomically validates, syncs `Memory.SetBudget` / `Memory.SetTTL`, and rebuilds `PollyLLM` (stored in an `atomic.Pointer`) only when `APIConfig` fields change.
 -   `ToolRegistry`: `AddTool` and `RemoveTool` serialize tool I/O under `toolMu` (strict lock order `toolMu -> config.Store.mu`, never holding the config write lock across I/O) and track active mutations against `Close`.
 -   `Memory` (`internal/memory`): conversations, artifacts, retention limits, budgets, and expiry sweeps.
--   `Agents` (`internal/subagents`): optional background child agent tracker (nil when `--subagents` is disabled).
+-   `Agents` (`internal/subagents`): background agent `Tracker`, instantiated whenever `--subagents` is enabled **or** `cfg.Agents` is non-empty so `/agents`, `/clear` (`CancelSession`), and `Close` drain both spawned and YAML-triggered agents (`spawn_agent` / `list_agents` tools are registered only when `--subagents` is enabled).
 -   `Go(fn)` / `Close(ctx)`: lifecycle-tracked goroutine spawner and graceful shutdown coordinator.
 
 ### Conversations & Memory (`internal/memory`)
@@ -151,16 +156,24 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
     -   Long incoming messages and large tool outputs spill to artifacts (`read_artifact`); over 90% of `maxcontext`, polly clears read tool results and then summarizes older exchanges (`read_transcript` reaches retained history).
     -   A failed turn keeps partial output and replies `Stopped:`.
 
-### `LLM`
+### `LLM` & Unified Agent Runner (`internal/subagents`)
 
-Abstracts the AI provider (`internal/llm/polly.go`):
+`LLM` (`internal/llm/polly.go`, `completion.go`, `subagent.go`) abstracts the AI provider:
 -   `ChatCompletionStream(turn, req)`: returns `core.CompletionStream{Chunks, Done}`. Callers drain `Chunks` before reading `Done`; both close after conversation history is persisted.
--   `RunSubagent(ctx, spec)`: runs an isolated child agent with a derived tool registry (excluding channel-write tools and `spawn_agent`) and scratch artifact store.
+-   `CompleteWithoutTools(turn, msg)`: zero tools, empty standalone registry, `DisableTools: true`, and no polly built-ins; used by `subagents` relay delivery (`deliver`), `OpBehavior`, and `JoinBehavior`.
+-   `CompleteWithAllowedTools(turn, msg, allowPatterns)`: standalone snapshot registry matching `path.Match` patterns while unconditionally excluding `spawn_agent` and `ChannelWriteTool`, failing closed to zero tools when empty or unmatched.
+-   `RunSubagent(ctx, spec)`: runs an isolated child agent on a standalone snapshot registry with optional `Model`, `Prompt`, `ThinkingEffort`, `MaxTokens`, `Temperature`, `Timeout`, `History`, and fail-closed `RestrictTools` semantics.
+
+`subagents.Launch` (`internal/subagents/subagents.go`) unifies execution for both parameterized `spawn_agent` (named YAML presets with strict narrowing-only tool enforcement, or ad-hoc overrides with operator-clamped `timeout`) and YAML-triggered `AgentBehavior`:
+-   Validates tools synchronously (`llm.ValidateSubagentToolsRestricted`) before admitting to `Tracker` or announcing `"delegating:"`.
+-   Snapshots channel history lock-free via `core.InspectConversation` before launch when `memory == "channel"`.
+-   Runs unprivileged via `UnprivilegedBackground` and `sys.Go`, guaranteeing `OnFinish` runs once (even on synchronous errors) so caller semaphores never leak.
+-   Supports `reply: "relay"` (zero-tool `CompleteWithoutTools` relay turn with bounded verbatim fallback), `reply: "direct"` (bounded direct IRC output, optionally recording task + reply to channel memory), and `reply: "silent"` (no IRC output, optionally recording to channel memory).
 
 ## Trust Boundaries
 
 1.  **Configuration & Secrets**:
-    -   Strict YAML parser rejects unknown/duplicate keys and validates all ranges/hostmasks before connecting.
+    -   Strict YAML parser rejects unknown/duplicate keys (including inside `agents:` and `triggers:`) and validates all ranges/hostmasks/patterns/regexes before connecting.
     -   `bot.NewSystem` scrubs all `SOULSHACK_*` environment variables from the process environment before sandbox probing, tool `--schema` discovery, or subprocess execution (protecting API keys, SASL passwords, and channel keys in both `--sandbox=true` and `--sandbox=false` modes).
     -   `/set` redacts secret settings before debug logging; `/get` masks API keys.
 2.  **Admin Authorization**:
@@ -169,7 +182,9 @@ Abstracts the AI provider (`internal/llm/polly.go`):
     -   `/admins remove` refuses removing the last admin.
 3.  **Tool & Subprocess Containment**:
     -   `--sandbox` defaults to `true`; `NewSystem` probes the platform sandbox (`sandbox.Probe`) at startup and fails fast if the runtime cannot execute sandboxed commands.
-    -   Channel-write IRC tools (`irc__op`, `irc__kick`, `irc__ban`, `irc__mode_set`, `irc__invite`, `irc__topic`, `irc__action`) declare `WritesChannel() == true` and are withheld from silent URL turns and child subagents.
+    -   Channel-write IRC tools (`irc__op`, `irc__kick`, `irc__ban`, `irc__mode_set`, `irc__invite`, `irc__topic`, `irc__action`) declare `WritesChannel() == true` and are unconditionally withheld from silent URL turns, `CompleteWithAllowedTools`, and child subagents (even under `"*"`).
+    -   YAML-configured agents run with `RestrictTools: true` (omitted/empty `tools:` = zero tools). When `spawn_agent` references a named preset, caller-supplied `tools` can only narrow the preset's allowlist (widening is refused) and caller-supplied `timeout` is clamped to the operator cap.
     -   PM callers cannot spoof `irc__action` into configured channels or leak channel rosters/modes/hostmasks via `irc__names`, `irc__mode_query`, or `irc__whois`.
-4.  **Unprivileged Background Execution**:
-    -   Passive URL analysis and subagent report delivery run under `UnprivilegedBackground` (`IsAdmin() == false`), preventing untrusted content from escalating to admin privileges.
+4.  **Unprivileged Background & Zero-Tool Passive Execution**:
+    -   Passive URL analysis, YAML-triggered agents, and background subagent execution/delivery all run under `UnprivilegedBackground` / `WithoutAdmin` (`IsAdmin() == false`), preventing untrusted content from escalating to admin privileges.
+    -   `OpBehavior`, `JoinBehavior`, and `subagents` report relay turns (`deliver`) run with zero tools (`CompleteWithoutTools`), eliminating tool execution on passive/relay turns.

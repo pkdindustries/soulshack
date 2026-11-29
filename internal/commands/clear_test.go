@@ -275,3 +275,58 @@ func TestClearCommand_CancelsRealSubagentTracker(t *testing.T) {
 		t.Fatalf("sys.Close: %v", err)
 	}
 }
+
+func TestClearCommand_CancelsTriggeredAgentLaunchedViaUnifiedRunner(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	tracker := subagents.NewTracker()
+	sys.SetAgents(tracker)
+	// Note: spawn_agent is NOT registered (simulating Subagents=false with YAML agents).
+
+	started := make(chan struct{})
+	canceled := make(chan error, 1)
+	sys.SetLLM(&mocktest.MockLLM{
+		Subagent: func(ctx context.Context, _ core.SubagentSpec) (core.SubagentResult, error) {
+			close(started)
+			<-ctx.Done()
+			canceled <- ctx.Err()
+			return core.SubagentResult{}, ctx.Err()
+		},
+	})
+
+	conv := sys.Conversation(t, "#test")
+	triggerCtx := mocktest.NewMockContext().WithSystem(sys).WithSource("alice")
+	res, err := subagents.Launch(triggerCtx, tracker, subagents.LaunchRequest{
+		Task:          "watch url",
+		Label:         "url-watcher",
+		RestrictTools: true,
+		Reply:         "direct",
+		Announce:      false,
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	<-started
+
+	adminCtx := mocktest.NewMockContext().WithSystem(sys).WithConversation(conv).WithAdmin(true).WithArgs("/clear")
+	(&ClearCommand{}).ExecuteTurn(adminCtx.Turn())
+
+	if adminCtx.LastReply() != "Conversation cleared (1 active agent canceled)." {
+		t.Fatalf("reply = %q, want canceled count 1", adminCtx.LastReply())
+	}
+	select {
+	case err := <-canceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("triggered agent was not canceled by /clear")
+	}
+	select {
+	case <-res.Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("triggered agent did not settle after /clear")
+	}
+	if replies := triggerCtx.AllReplies(); len(replies) != 0 {
+		t.Fatalf("canceled triggered agent wrote reply: %q", replies)
+	}
+}

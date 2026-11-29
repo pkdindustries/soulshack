@@ -1,12 +1,17 @@
 package bot_test
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alexschlessinger/pollytool/subagent"
+	"github.com/urfave/cli/v3"
 
 	"pkdindustries/soulshack/internal/bot"
+	"pkdindustries/soulshack/internal/config"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -110,6 +115,130 @@ func TestNewSystemDefaultToolsAreOptIn(t *testing.T) {
 		}
 		if _, ok := sys.GetToolRegistry().Get(name); !ok {
 			t.Fatalf("%s was not registered after LoadToolAuto", name)
+		}
+	}
+}
+
+func TestNewSystemTrackerActiveForYAMLAgentsEvenWhenSubagentsDisabled(t *testing.T) {
+	noDelegate := false
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.Sandbox = false
+	cfg.Bot.Subagents = false
+	cfg.Agents = []config.AgentConfig{
+		{
+			Name:        "url-watcher",
+			Description: "Summarizes URLs",
+			Delegate:    &noDelegate,
+			Triggers:    []config.AgentTriggerConfig{{Match: "^https?://"}},
+		},
+	}
+
+	sys, err := bot.NewSystem(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+	if sys.GetAgents() == nil {
+		t.Fatal("expected agent tracker to be initialized when cfg.Agents is non-empty")
+	}
+	if _, ok := sys.GetToolRegistry().Get(subagent.ToolName); ok {
+		t.Fatal("spawn_agent must not be registered when Subagents=false")
+	}
+	if _, ok := sys.GetToolRegistry().Get("list_agents"); ok {
+		t.Fatal("list_agents must not be registered when Subagents=false")
+	}
+}
+
+func TestNewSystemPassesDelegatablePresetsToSpawnAgentDescription(t *testing.T) {
+	noDelegate := false
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.Sandbox = false
+	cfg.Bot.Subagents = true
+	cfg.Agents = []config.AgentConfig{
+		{Name: "researcher", Description: "Deep research specialist"},
+		{Name: "watcher", Description: "Trigger only", Delegate: &noDelegate},
+	}
+
+	sys, err := bot.NewSystem(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+	spawner, ok := sys.GetToolRegistry().Get(subagent.ToolName)
+	if !ok {
+		t.Fatal("spawn_agent not registered")
+	}
+	desc := spawner.GetSchema().Description()
+	if !strings.Contains(desc, "researcher: Deep research specialist") {
+		t.Fatalf("spawn_agent description missing delegatable preset: %s", desc)
+	}
+	if strings.Contains(desc, "watcher") {
+		t.Fatalf("spawn_agent description leaked delegate:false preset: %s", desc)
+	}
+}
+
+func TestExampleChatbotYAMLAndCommentedAgentsValidateCleanly(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "chatbot.yml"))
+	if err != nil {
+		t.Fatalf("read examples/chatbot.yml: %v", err)
+	}
+
+	parseFile := func(path string) (*config.Configuration, error) {
+		var got *config.Configuration
+		cmd := &cli.Command{
+			Name:  "soulshack",
+			Flags: config.GetFlags(),
+			Action: func(_ context.Context, c *cli.Command) error {
+				var err error
+				got, err = config.NewConfiguration(c)
+				return err
+			},
+		}
+		err := cmd.Run(context.Background(), []string{"soulshack", "--config", path})
+		return got, err
+	}
+
+	// 1. As-is example config must parse and validate cleanly.
+	if _, err := parseFile(filepath.Join("..", "..", "examples", "chatbot.yml")); err != nil {
+		t.Fatalf("examples/chatbot.yml failed validation: %v", err)
+	}
+
+	// 2. Uncommenting the agents: block must also parse and validate cleanly with the 3 examples.
+	lines := strings.Split(string(raw), "\n")
+	inAgents := false
+	for i, line := range lines {
+		if line == "# agents:" {
+			inAgents = true
+		}
+		if inAgents {
+			if strings.HasPrefix(line, "# ===") {
+				inAgents = false
+				continue
+			}
+			if line == "#" {
+				lines[i] = ""
+			} else if strings.HasPrefix(line, "# ") {
+				lines[i] = strings.TrimPrefix(line, "# ")
+			}
+		}
+	}
+	uncommented := filepath.Join(t.TempDir(), "chatbot-agents.yml")
+	if err := os.WriteFile(uncommented, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseFile(uncommented)
+	if err != nil {
+		t.Fatalf("uncommented agents block in examples/chatbot.yml failed validation: %v", err)
+	}
+	wantNames := []string{"url-watcher", "github-pr", "researcher"}
+	if len(cfg.Agents) != len(wantNames) {
+		t.Fatalf("got %d agents, want %d: %+v", len(cfg.Agents), len(wantNames), cfg.Agents)
+	}
+	for i, want := range wantNames {
+		if cfg.Agents[i].Name != want {
+			t.Errorf("agent[%d].Name = %q, want %q", i, cfg.Agents[i].Name, want)
 		}
 	}
 }

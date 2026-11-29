@@ -18,6 +18,7 @@ import (
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/irc"
+	"pkdindustries/soulshack/internal/subagents"
 )
 
 const (
@@ -172,12 +173,27 @@ func newIRCClient(cfg *config.Configuration) *girc.Client {
 func newBehaviorRegistry(sys core.System, cfg *config.Configuration) *behaviors.Registry {
 	cmdRegistry := newCommandRegistry(sys)
 
-	// Order matters: passive watchers first, addressed last as fallback.
+	// Order matters: lifecycle, configured YAML agents, built-in watchers, chat fallback.
 	behaviorRegistry := behaviors.NewRegistry()
 	// Lifecycle behaviors
 	behaviorRegistry.Register(&behaviors.ConnectedBehavior{})
 	behaviorRegistry.Register(&behaviors.NickErrorBehavior{})
 	behaviorRegistry.Register(&behaviors.ChannelErrorBehavior{})
+	// Configured YAML trigger agents (in YAML declaration order)
+	if cfg != nil && len(cfg.Agents) > 0 {
+		tracker, _ := sys.GetAgents().(*subagents.Tracker)
+		for _, agent := range cfg.Agents {
+			if len(agent.Triggers) == 0 {
+				continue
+			}
+			ab, err := behaviors.NewAgentBehavior(agent, tracker)
+			if err != nil {
+				slog.Error("agent_behavior_init_failed", "agent", agent.Name, "error", err)
+				continue
+			}
+			behaviorRegistry.Register(ab)
+		}
+	}
 	// Reactive behaviors
 	behaviorRegistry.Register(&behaviors.URLBehavior{})
 	behaviorRegistry.Register(&behaviors.OpBehavior{})

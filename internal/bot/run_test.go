@@ -15,8 +15,10 @@ import (
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/behaviors"
+	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/irc"
+	"pkdindustries/soulshack/internal/subagents"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -472,4 +474,96 @@ func TestRunConnectLoopStopsAtMaxRetriesAndFatalAndCancel(t *testing.T) {
 			t.Fatalf("loopErr = %v, want nil on ctx cancel", loopErr)
 		}
 	})
+}
+
+func TestBehaviorAndCommandRegistryWiringForYAMLAgents(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.Sandbox = false
+	cfg.Bot.Subagents = false
+	cfg.Bot.Addressed = false
+	cfg.Agents = []config.AgentConfig{
+		{
+			Name:        "delegate-only",
+			Description: "No triggers; should not register behavior",
+		},
+		{
+			Name:  "first-watcher",
+			Reply: "silent",
+			Triggers: []config.AgentTriggerConfig{
+				{Match: "^!combo", Fallthrough: true},
+			},
+		},
+		{
+			Name:  "second-watcher",
+			Reply: "direct",
+			Triggers: []config.AgentTriggerConfig{
+				{Command: "!combo"},
+			},
+		},
+	}
+
+	sys, err := NewSystem(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sys.Close(context.Background()) })
+
+	// /agents must be registered even when Subagents=false because cfg.Agents is non-empty.
+	cmdReg := newCommandRegistry(sys)
+	if _, ok := cmdReg.Get("/agents"); !ok {
+		t.Fatal("/agents was not registered when cfg.Agents is non-empty")
+	}
+
+	// Swap in mock LLM on SystemImpl to verify YAML declaration order & fallthrough end-to-end.
+	var mu sync.Mutex
+	var launched []string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	sys.(*SystemImpl).setLLM(&mocktest.MockLLM{
+		Responses: []string{"main chat should not run"},
+		Subagent: func(_ context.Context, spec core.SubagentSpec) (core.SubagentResult, error) {
+			mu.Lock()
+			launched = append(launched, spec.Label)
+			mu.Unlock()
+			wg.Done()
+			return core.SubagentResult{Text: "from " + spec.Label}, nil
+		},
+	})
+
+	reg := newBehaviorRegistry(sys, cfg)
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithConfig(cfg).WithAddressed(false).WithArgs("!combo", "hello").WithSource("alice")
+	ev := &girc.Event{Command: girc.PRIVMSG, Source: &girc.Source{Name: "alice"}, Params: []string{"#test", "!combo hello"}}
+
+	if !reg.Process(ctx, ev) {
+		t.Fatal("expected YAML agents to handle !combo event")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for both YAML agents to run")
+	}
+
+	// Wait for tracker to drain so direct reply finishes.
+	tracker := sys.GetAgents().(*subagents.Tracker)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(tracker.List()) > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotLaunched := append([]string(nil), launched...)
+	mu.Unlock()
+	if len(gotLaunched) != 2 {
+		t.Fatalf("launched = %v, want first-watcher and second-watcher", gotLaunched)
+	}
+	// NonAddressedBehavior must NOT have run because second-watcher did not fall through.
+	if replies := ctx.AllReplies(); len(replies) != 1 || replies[0] != "from second-watcher" {
+		t.Fatalf("replies = %q, want only [from second-watcher]", replies)
+	}
 }

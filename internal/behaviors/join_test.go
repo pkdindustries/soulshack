@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/alexschlessinger/pollytool/messages"
-	"github.com/alexschlessinger/pollytool/subagent"
+	"github.com/alexschlessinger/pollytool/tools"
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/core"
@@ -87,21 +87,25 @@ func TestJoinBehavior_CheckUsesLiveCaseFoldedNickAndFallback(t *testing.T) {
 
 func TestJoinBehavior_CannotDelegate(t *testing.T) {
 	sys := mocktest.NewMockSystem(t)
-	model := &mocktest.MockLLM{Responses: []string{"hello!"}}
-	sys.LLM = model
+	inspector := &adminInspectingLLM{MockLLM: mocktest.MockLLM{Responses: []string{"hello!"}}}
+	sys.LLM = inspector
 	subagents.Register(sys.ToolRegistry, subagents.NewTracker())
+	sys.ToolRegistry.Register(&tools.Func{Name: "search", Desc: "search"})
 
 	ctx := mocktest.NewMockContext().WithSystem(sys).WithAdmin(true)
 	ev := &girc.Event{Command: girc.JOIN, Source: &girc.Source{Name: "soulshack"}, Params: []string{"#test"}}
 	(&JoinBehavior{}).Execute(ctx, ev)
 
-	req := model.GetLastRequest()
+	req := inspector.GetLastRequest()
 	if req == nil {
 		t.Fatal("join behavior did not call LLM")
 	}
-	for _, tool := range req.Tools {
-		if tool.GetName() == subagent.ToolName {
-			t.Fatal("join behavior must not be offered spawn_agent")
-		}
+	if len(req.Tools) != 0 {
+		t.Fatalf("join behavior must run with zero tools, got %v", req.Tools)
+	}
+	inspector.mu.Lock()
+	defer inspector.mu.Unlock()
+	if len(inspector.sawAdmin) != 1 || inspector.sawAdmin[0] {
+		t.Fatalf("join behavior must run unprivileged, sawAdmin=%v", inspector.sawAdmin)
 	}
 }
