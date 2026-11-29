@@ -82,9 +82,6 @@ func (c *Configuration) Validate() error {
 	if err := ValidateTemperature(float64(c.Model.Temperature)); err != nil {
 		errs = append(errs, fmt.Errorf("invalid temperature: %w", err))
 	}
-	if err := ValidateTopP(float64(c.Model.TopP)); err != nil {
-		errs = append(errs, fmt.Errorf("invalid top_p: %w", err))
-	}
 	if err := ValidateThinkingEffort(c.Model.ThinkingEffort); err != nil {
 		errs = append(errs, fmt.Errorf("invalid thinkingeffort: %w", err))
 	}
@@ -167,17 +164,6 @@ func ValidateTemperature(v float64) error {
 	}
 	if v < 0 || v > 2 {
 		return fmt.Errorf("provide a float between 0 and 2, got %g", v)
-	}
-	return nil
-}
-
-// ValidateTopP checks that top_p is finite and in [0, 1].
-func ValidateTopP(v float64) error {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return errors.New("must be a finite number between 0 and 1")
-	}
-	if v < 0 || v > 1 {
-		return fmt.Errorf("provide a float between 0 and 1, got %g", v)
 	}
 	return nil
 }

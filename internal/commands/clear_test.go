@@ -1,13 +1,19 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/alexschlessinger/pollytool/messages"
+	"github.com/alexschlessinger/pollytool/subagent"
 
 	"pkdindustries/soulshack/internal/core"
 	"pkdindustries/soulshack/internal/memory"
+	"pkdindustries/soulshack/internal/subagents"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -134,4 +140,138 @@ func TestClearCommand_CancelsActiveSubagents(t *testing.T) {
 			t.Fatalf("reply = %q", ctx.LastReply())
 		}
 	})
+}
+
+var _ SubagentCanceler = (*subagents.Tracker)(nil)
+
+func TestClearCommand_CancelsRealSubagentTracker(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	tracker := subagents.NewTracker()
+	sys.SetAgents(tracker)
+	subagents.Register(sys.ToolRegistry, tracker)
+
+	targetStarted := make(chan struct{})
+	otherStarted := make(chan struct{})
+	targetCanceled := make(chan error, 1)
+	releaseOther := make(chan struct{})
+	otherDone := make(chan struct{})
+
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	sys.SetLLM(&mocktest.MockLLM{
+		Responses: []string{"relay reply"},
+		Subagent: func(ctx context.Context, spec core.SubagentSpec) (core.SubagentResult, error) {
+			mu.Lock()
+			if !seen[spec.Label] {
+				seen[spec.Label] = true
+				switch spec.Label {
+				case "target-job":
+					close(targetStarted)
+				case "other-job":
+					close(otherStarted)
+				}
+			}
+			mu.Unlock()
+
+			switch spec.Label {
+			case "target-job":
+				<-ctx.Done()
+				targetCanceled <- ctx.Err()
+				return core.SubagentResult{}, ctx.Err()
+			case "other-job":
+				defer close(otherDone)
+				select {
+				case <-releaseOther:
+					return core.SubagentResult{Text: "other finished"}, nil
+				case <-ctx.Done():
+					return core.SubagentResult{}, ctx.Err()
+				}
+			default:
+				return core.SubagentResult{Text: "unexpected"}, nil
+			}
+		},
+	})
+
+	spawnTool, ok := sys.ToolRegistry.Get(subagent.ToolName)
+	if !ok {
+		t.Fatalf("expected %s tool to be registered", subagent.ToolName)
+	}
+
+	targetConv := sys.Conversation(t, "#test")
+	if err := targetConv.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "start job"}}); err != nil {
+		t.Fatal(err)
+	}
+	targetSpawnCtx := mocktest.NewMockContext().WithSystem(sys).WithConversation(targetConv).WithSource("alice")
+	if _, err := spawnTool.Execute(targetSpawnCtx.Turn(), map[string]any{"task": "research #test", "label": "target-job"}); err != nil {
+		t.Fatalf("spawn target-job: %v", err)
+	}
+
+	otherConv := sys.Conversation(t, "bob")
+	otherSpawnCtx := mocktest.NewMockContext().WithSystem(sys).WithConversation(otherConv).WithPrivate(true).WithSource("bob")
+	if _, err := spawnTool.Execute(otherSpawnCtx.Turn(), map[string]any{"task": "research dm", "label": "other-job"}); err != nil {
+		t.Fatalf("spawn other-job: %v", err)
+	}
+
+	select {
+	case <-targetStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("target-job did not start")
+	}
+	select {
+	case <-otherStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("other-job did not start")
+	}
+	if got := len(tracker.List()); got != 2 {
+		t.Fatalf("active agents before /clear = %d, want 2", got)
+	}
+
+	reg := NewRegistry()
+	reg.Register(&ClearCommand{})
+	adminCtx := mocktest.NewMockContext().WithSystem(sys).WithConversation(targetConv).WithAdmin(true).WithArgs("/clear")
+	reg.Dispatch(adminCtx.Turn())
+
+	if adminCtx.LastReply() != "Conversation cleared (1 active agent canceled)." {
+		t.Fatalf("reply = %q, want %q", adminCtx.LastReply(), "Conversation cleared (1 active agent canceled).")
+	}
+	if targetConv.Len() != 0 {
+		t.Fatalf("target conversation len after /clear = %d, want 0", targetConv.Len())
+	}
+
+	select {
+	case err := <-targetCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("target-job cancel err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("target-job was not canceled by /clear")
+	}
+
+	// Wait for target-job to be forgotten by the tracker while other-job remains active.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		active := tracker.List()
+		if len(active) == 1 && active[0].Label == "other-job" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tracker.List() after /clear = %+v, want only other-job", active)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Canceled subagent must not deliver a stray report to #test.
+	if replies := targetSpawnCtx.AllReplies(); len(replies) != 0 {
+		t.Fatalf("canceled subagent sent unexpected replies: %q", replies)
+	}
+
+	close(releaseOther)
+	select {
+	case <-otherDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("other-job did not finish")
+	}
+	if err := sys.Close(context.Background()); err != nil {
+		t.Fatalf("sys.Close: %v", err)
+	}
 }

@@ -214,43 +214,6 @@ func TestSetCommand_InvalidDuration(t *testing.T) {
 	}
 }
 
-func TestSetCommand_TopPBounds(t *testing.T) {
-	tests := []struct {
-		name      string
-		value     string
-		wantError bool
-	}{
-		{"valid 0", "0", false},
-		{"valid 0.5", "0.5", false},
-		{"valid 1", "1", false},
-		{"too low", "-0.1", true},
-		{"too high", "1.5", true},
-		{"way too high", "2", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockSys := mocktest.NewMockSystem(t)
-			ctx := mocktest.NewTurnContext(t, mockSys, "test").
-				WithAdmin(true).
-				WithArgs("/set", "top_p", tt.value)
-
-			cmd := &SetCommand{}
-			cmd.Execute(ctx.Turn())
-
-			if ctx.ReplyCount() != 1 {
-				t.Fatalf("expected 1 reply, got %d", ctx.ReplyCount())
-			}
-
-			hasError := strings.Contains(ctx.LastReply(), "invalid") ||
-				strings.Contains(ctx.LastReply(), "between 0 and 1")
-			if hasError != tt.wantError {
-				t.Errorf("top_p=%s: wantError=%v but got reply: %s", tt.value, tt.wantError, ctx.LastReply())
-			}
-		})
-	}
-}
-
 func TestSetCommand_ChunkMaxEdgeCases(t *testing.T) {
 	tests := []struct {
 		name      string

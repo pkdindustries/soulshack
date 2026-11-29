@@ -60,7 +60,6 @@ type ModelConfig struct {
 	Model          string
 	MaxTokens      int
 	Temperature    float32
-	TopP           float32
 	ThinkingEffort string // off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget
 	Stream         bool   // true = streaming (default), false = non-streaming
 }
@@ -156,7 +155,6 @@ func GetFlags() []cli.Flag {
 		&cli.StringFlag{Name: "model", Value: "ollama/llama3.2", Usage: "model to be used for responses", Sources: envSrc("SOULSHACK_MODEL")},
 		&cli.DurationFlag{Name: "apitimeout", Aliases: []string{"t"}, Value: time.Minute * 5, Usage: "timeout for each completion request", Sources: envSrc("SOULSHACK_APITIMEOUT")},
 		&cli.FloatFlag{Name: "temperature", Value: 0.7, Usage: "temperature for the completion", Sources: envSrc("SOULSHACK_TEMPERATURE")},
-		&cli.FloatFlag{Name: "top_p", Value: 1.0, Usage: "top P value for the completion", Sources: envSrc("SOULSHACK_TOP_P")},
 		&cli.StringFlag{Name: "thinkingeffort", Value: "off", Usage: "thinking effort: off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget", Sources: envSrc("SOULSHACK_THINKINGEFFORT")},
 		&cli.BoolFlag{Name: "stream", Value: true, Usage: "enable streaming responses", Sources: envSrc("SOULSHACK_STREAM")},
 		&cli.StringSliceFlag{Name: "tool", Usage: "tools to load (shell scripts, MCP server JSON files, or native tools like irc__op)", Sources: envSrc("SOULSHACK_TOOL")},
@@ -242,7 +240,6 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 			Model:          resolveString(c, "model", y.model),
 			MaxTokens:      resolveInt(c, "maxtokens", y.maxTokens),
 			Temperature:    float32(resolveFloat(c, "temperature", y.temperature)),
-			TopP:           float32(resolveFloat(c, "top_p", y.topP)),
 			ThinkingEffort: resolveString(c, "thinkingeffort", y.thinkingEffort),
 			Stream:         resolveBool(c, "stream", y.stream),
 		},

@@ -116,32 +116,47 @@ func TestDispatch_WithConversationErrorMapping(t *testing.T) {
 		// Hold the active turn.
 		_ = sys.Conversation(t, "#test")
 
-		// Occupy the single allowed waiter slot.
-		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
-		defer cancelWaiter()
-		waiterDone := make(chan struct{})
+		// With MaxWaiters == 1 and the active turn held, dispatching two concurrent
+		// turns guarantees that one occupies the sole waiter slot while the other
+		// immediately fails with ErrConversationBusy, independent of goroutine scheduling.
+		reqCtx, cancelReqs := context.WithCancel(context.Background())
+		defer cancelReqs()
+
+		ctx1 := mocktest.NewMockContext().WithSystem(sys).WithContext(reqCtx).WithArgs("hello")
+		ctx2 := mocktest.NewMockContext().WithSystem(sys).WithContext(reqCtx).WithArgs("hello")
+		done1 := make(chan struct{})
+		done2 := make(chan struct{})
+
 		go func() {
-			defer close(waiterDone)
-			_ = mem.With(waiterCtx, "#test", func(*memory.Conversation) {})
+			defer close(done1)
+			dispatch(ctx1, "addressed", reg)
+		}()
+		go func() {
+			defer close(done2)
+			dispatch(ctx2, "addressed", reg)
 		}()
 
-		// Wait until the waiter goroutine is queued, using a bounded timeout on each probe
-		// so the probe can never deadlock if it races ahead of the waiter goroutine.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			probeCtx, cancelProbe := context.WithTimeout(context.Background(), 20*time.Millisecond)
-			ctx := mocktest.NewMockContext().WithSystem(sys).WithContext(probeCtx).WithArgs("hello")
-			dispatch(ctx, "addressed", reg)
-			cancelProbe()
-			if strings.Contains(ctx.LastReply(), "Too many requests queued") {
-				cancelWaiter()
-				<-waiterDone
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-done1:
+		case <-done2:
+		case <-time.After(2 * time.Second):
+			cancelReqs()
+			<-done1
+			<-done2
+			t.Fatal("timed out waiting for ErrConversationBusy turn to return")
 		}
-		cancelWaiter()
-		<-waiterDone
-		t.Fatal("never observed ErrConversationBusy reply")
+		cancelReqs()
+		<-done1
+		<-done2
+
+		busyCount := 0
+		for _, c := range []*mocktest.MockChatContext{ctx1, ctx2} {
+			if strings.Contains(c.LastReply(), "Too many requests queued") {
+				busyCount++
+			}
+		}
+		if busyCount != 1 {
+			t.Fatalf("busy replies = %d, want 1 (ctx1=%q, ctx2=%q)", busyCount, ctx1.AllReplies(), ctx2.AllReplies())
+		}
 	})
 }

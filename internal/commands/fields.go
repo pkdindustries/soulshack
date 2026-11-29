@@ -34,7 +34,6 @@ var configFields = map[string]configField{
 	"stream":             boolSetting(func(c *settings) *bool { return &c.Model.Stream }),
 	"maxtokens":          intSetting(func(c *settings) *int { return &c.Model.MaxTokens }, 1),
 	"temperature":        floatSetting(func(c *settings) *float32 { return &c.Model.Temperature }, config.ValidateTemperature),
-	"top_p":              floatSetting(func(c *settings) *float32 { return &c.Model.TopP }, config.ValidateTopP),
 	"openaiurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OpenAIURL })),
 	"ollamaurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OllamaURL })),
 	"ollamakey":          secretSetting(func(c *settings) *string { return &c.API.OllamaKey }),

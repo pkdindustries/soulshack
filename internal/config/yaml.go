@@ -53,7 +53,6 @@ type yamlValues struct {
 	model          *string
 	maxTokens      *int
 	temperature    *float64
-	topP           *float64
 	thinkingEffort *string
 	stream         *bool
 
@@ -348,8 +347,6 @@ func (y *yamlValues) applyModelKey(key string, v *yaml.Node) error {
 		return y.setInt("maxtokens", &y.maxTokens, v)
 	case "temperature":
 		return y.setFloat("temperature", &y.temperature, v)
-	case "top_p":
-		return y.setFloat("top_p", &y.topP, v)
 	case "thinkingeffort":
 		return y.setString("thinkingeffort", &y.thinkingEffort, v)
 	case "stream":
@@ -470,8 +467,6 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 		return y.setInt("maxtokens", &y.maxTokens, v)
 	case "temperature":
 		return y.setFloat("temperature", &y.temperature, v)
-	case "top_p":
-		return y.setFloat("top_p", &y.topP, v)
 	case "thinkingeffort":
 		return y.setString("thinkingeffort", &y.thinkingEffort, v)
 	case "stream":

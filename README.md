@@ -173,7 +173,6 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--model` | `ollama/llama3.2` | `SOULSHACK_MODEL` | LLM model (`provider/name`) |
 | `--maxtokens` | `16384` | `SOULSHACK_MAXTOKENS` | Max tokens per response |
 | `--temperature` | `0.7` | `SOULSHACK_TEMPERATURE` | Sampling temperature (0–2) |
-| `--top_p` | `1.0` | `SOULSHACK_TOP_P` | Nucleus sampling parameter (0–1) |
 | `--thinkingeffort` | `off` | `SOULSHACK_THINKINGEFFORT` | Reasoning effort: `off`, `dynamic`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a token budget |
 | `--stream` | `true` | `SOULSHACK_STREAM` | Enable streaming responses |
 | `-t, --apitimeout` | `5m` | `SOULSHACK_APITIMEOUT` | Timeout for each completion request |
@@ -254,7 +253,6 @@ model:
   model: "openai/gpt-5.1"
   maxtokens: 16384
   temperature: 0.7
-  top_p: 1.0
   thinkingeffort: "off"
   stream: true
 
@@ -318,7 +316,7 @@ Run with: `./soulshack --config config.yml`
 | `/admins` / `/admins list` | Yes | List configured admin hostmasks |
 | `/admins add <hostmask>` | Yes | Add an admin hostmask (case-insensitive) |
 | `/admins remove <hostmask>` | Yes | Remove an admin hostmask (refuses removing the last remaining admin) |
-| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `top_p`, `maxtokens`, `thinkingeffort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `urlwatcher`, `urlwatchersilent`, `opwatcher`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings) |
+| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `maxtokens`, `thinkingeffort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `urlwatcher`, `urlwatchersilent`, `opwatcher`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings) |
 | `/get <key>` | No | Get a config parameter (API keys are masked) |
 | `/stats` | No | Show conversation statistics (read-only snapshot) |
 | `/clear` | Yes | Clear the current conversation |

@@ -186,7 +186,6 @@ model:
   model: "anthropic/claude-opus-4-5"
   maxtokens: 8192
   temperature: 0.5
-  top_p: 0.9
   thinkingeffort: high
   stream: false
 session:
@@ -213,7 +212,7 @@ api:
 		if !cfg.Bot.Verbose || cfg.Bot.LogLevel != "debug" || cfg.Bot.LogFormat != "json" || cfg.Bot.Addressed || cfg.Bot.Sandbox || !cfg.Bot.Subagents || cfg.Bot.SubagentTimeout != 20*time.Minute || cfg.Bot.SubagentMax != 8 || cfg.Bot.SubagentMaxPerChat != 3 {
 			t.Fatalf("bot mismatch: %+v", cfg.Bot)
 		}
-		if cfg.Model.Model != "anthropic/claude-opus-4-5" || cfg.Model.MaxTokens != 8192 || cfg.Model.Temperature != 0.5 || cfg.Model.TopP != 0.9 || cfg.Model.ThinkingEffort != "high" || cfg.Model.Stream {
+		if cfg.Model.Model != "anthropic/claude-opus-4-5" || cfg.Model.MaxTokens != 8192 || cfg.Model.Temperature != 0.5 || cfg.Model.ThinkingEffort != "high" || cfg.Model.Stream {
 			t.Fatalf("model mismatch: %+v", cfg.Model)
 		}
 		if cfg.Session.ChunkMax != 300 || cfg.Session.MaxContext != 64000 || cfg.Session.TTL != 45*time.Minute || cfg.Session.Path != "/tmp/soulshack-test.db" {
@@ -395,10 +394,7 @@ func TestConfigurationValidation(t *testing.T) {
 			{"temperature > 2", []string{"--temperature", "2.5"}, "temperature"},
 			{"temperature NaN", []string{"--temperature", "NaN"}, "temperature"},
 			{"temperature +Inf", []string{"--temperature", "+Inf"}, "temperature"},
-			{"top_p < 0", []string{"--top_p", "-0.1"}, "top_p"},
-			{"top_p > 1", []string{"--top_p", "1.1"}, "top_p"},
-			{"top_p NaN", []string{"--top_p", "NaN"}, "top_p"},
-			{"top_p -Inf", []string{"--top_p", "-Inf"}, "top_p"},
+			{"temperature -Inf", []string{"--temperature", "-Inf"}, "temperature"},
 			{"invalid thinkingeffort", []string{"--thinkingeffort", "galaxybrain"}, "thinkingeffort"},
 			{"negative sessionduration", []string{"--sessionduration", "-1m"}, "sessionduration"},
 			{"negative maxcontext", []string{"--maxcontext", "-10"}, "maxcontext"},
@@ -428,7 +424,6 @@ func TestConfigurationValidation(t *testing.T) {
 			"--chunkmax", "0",
 			"--maxtokens", "0",
 			"--temperature", "0",
-			"--top_p", "0",
 			"--thinkingeffort", "2048",
 			"--sessionduration", "0s",
 			"--admins", "alice!~a@host.example",
@@ -437,14 +432,14 @@ func TestConfigurationValidation(t *testing.T) {
 			t.Fatalf("unexpected valid boundary config: %+v %+v", cfg.Session, cfg.Model)
 		}
 
-		cfg = parseConfig(t, "--chunkmax", "4", "--temperature", "2", "--top_p", "1")
-		if cfg.Session.ChunkMax != 4 || cfg.Model.Temperature != 2 || cfg.Model.TopP != 1 {
+		cfg = parseConfig(t, "--chunkmax", "4", "--temperature", "2")
+		if cfg.Session.ChunkMax != 4 || cfg.Model.Temperature != 2 {
 			t.Fatalf("unexpected upper boundary config: %+v %+v", cfg.Session, cfg.Model)
 		}
 	})
 
 	t.Run("YAML NaN and Inf rejected", func(t *testing.T) {
-		for _, yml := range []string{"temperature: .nan\n", "temperature: .inf\n", "top_p: -.inf\n"} {
+		for _, yml := range []string{"temperature: .nan\n", "temperature: .inf\n", "temperature: -.inf\n"} {
 			path := writeYAML(t, yml)
 			if _, err := parseConfigErr("--config", path); err == nil {
 				t.Fatalf("expected error for YAML %q", yml)
@@ -456,8 +451,8 @@ func TestConfigurationValidation(t *testing.T) {
 		if err := config.ValidateTemperature(math.NaN()); err == nil {
 			t.Fatal("ValidateTemperature(NaN) should fail")
 		}
-		if err := config.ValidateTopP(math.Inf(1)); err == nil {
-			t.Fatal("ValidateTopP(+Inf) should fail")
+		if err := config.ValidateTemperature(math.Inf(1)); err == nil {
+			t.Fatal("ValidateTemperature(+Inf) should fail")
 		}
 		if err := config.ValidateChunkMax(3); err == nil {
 			t.Fatal("ValidateChunkMax(3) should fail")
