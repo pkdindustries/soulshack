@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -219,5 +220,324 @@ func TestReopenRestoresCompactionState(t *testing.T) {
 		}
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIdleConversationsPrunedFromActiveMapUnderZeroTTL(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
+			cfg := Config{TTL: 0, MaxCachedKeys: 10}
+			if disk {
+				cfg.Path = filepath.Join(t.TempDir(), "zero_ttl.db")
+			}
+			m := testMemory(t, cfg)
+
+			for i := range 30 {
+				storeHistory(t, m, fmt.Sprintf("user-%d", i))
+			}
+
+			m.mu.Lock()
+			activeConvs := len(m.convs)
+			activeStored := len(m.convsByStored)
+			recentCount := len(m.recent)
+			recentListLen := m.recentList.Len()
+			m.mu.Unlock()
+
+			if activeConvs != 0 || activeStored != 0 {
+				t.Fatalf("idle maps not pruned: convs=%d convsByStored=%d, want 0", activeConvs, activeStored)
+			}
+			if recentCount != 10 || recentListLen != 10 {
+				t.Fatalf("recent LRU exceeded bound: map=%d list=%d, want 10", recentCount, recentListLen)
+			}
+			if got := len(m.Keys()); got != 10 {
+				t.Fatalf("Keys() len = %d, want 10", got)
+			}
+		})
+	}
+}
+
+func TestFailedEnterAndOpenDoNotLeakConvs(t *testing.T) {
+	m := testMemory(t, Config{TTL: 0})
+
+	// 1. Pre-canceled context never leaks into convs or recent.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := m.With(canceledCtx, "ghost-1", func(*Conversation) { t.Fatal("ran") }); err == nil {
+		t.Fatal("expected error for canceled ctx")
+	}
+
+	// 2. Waiter that times out while another turn holds the key cleans up cleanly.
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = m.With(context.Background(), "#held", func(*Conversation) {
+			close(holding)
+			<-release
+		})
+	}()
+	<-holding
+
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelShort()
+	if err := m.With(shortCtx, "#held", func(*Conversation) { t.Fatal("waiter ran") }); err == nil {
+		t.Fatal("expected timeout error")
+	}
+	close(release)
+	<-done
+
+	m.mu.Lock()
+	activeConvs := len(m.convs)
+	activeStored := len(m.convsByStored)
+	_, ghostInRecent := m.recent[sessionName("ghost-1")]
+	m.mu.Unlock()
+
+	if activeConvs != 0 || activeStored != 0 {
+		t.Fatalf("failed enter leaked active maps: convs=%d convsByStored=%d", activeConvs, activeStored)
+	}
+	if ghostInRecent {
+		t.Fatal("pre-canceled key leaked into recent cache")
+	}
+
+	// 3. Failed open (after store closed) does not leak convs or recent.
+	m2, err := New(Config{TTL: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.Close()
+	if err := m2.With(context.Background(), "ghost-open", func(*Conversation) { t.Fatal("ran on closed store") }); err == nil {
+		t.Fatal("expected error opening on closed store")
+	}
+	m2.mu.Lock()
+	c2, s2, r2 := len(m2.convs), len(m2.convsByStored), len(m2.recent)
+	m2.mu.Unlock()
+	if c2 != 0 || s2 != 0 || r2 != 0 {
+		t.Fatalf("failed open leaked state: convs=%d convsByStored=%d recent=%d", c2, s2, r2)
+	}
+}
+
+func TestPruneIdleRespectsConcurrentReopenSequence(t *testing.T) {
+	m := testMemory(t, Config{TTL: time.Minute})
+	storeHistory(t, m, "#chan")
+
+	_, beforeSeq := m.snapshotForExpire(sessionName("#chan"))
+	// Simulate a reopen occurring after expire snapshotted beforeSeq.
+	storeHistory(t, m, "#chan")
+
+	// Stale pruneIdle must not evict the newly opened entry.
+	m.pruneIdle(sessionName("#chan"), beforeSeq)
+	if keys := m.Keys(); len(keys) != 1 || keys[0] != "#chan" {
+		t.Fatalf("stale pruneIdle clobbered reopened key: keys=%v", keys)
+	}
+}
+
+func TestInspectDoesNotUpdateLastUsed(t *testing.T) {
+	m := testMemory(t, Config{TTL: time.Hour})
+	storeHistory(t, m, "#chan")
+
+	before, err := m.store.GetMetadata(context.Background(), sessionName("#chan"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	snap, err := m.Inspect(context.Background(), "#chan")
+	if err != nil || !snap.Exists {
+		t.Fatalf("Inspect failed: snap=%+v err=%v", snap, err)
+	}
+	after, err := m.store.GetMetadata(context.Background(), sessionName("#chan"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.LastUsed.Equal(before.LastUsed) {
+		t.Fatalf("Inspect mutated LastUsed: %v -> %v", before.LastUsed, after.LastUsed)
+	}
+}
+
+func TestConcurrentWithScratchInspectExpireSetTTLAndCloseRace(t *testing.T) {
+	m, err := New(Config{
+		TTL:           50 * time.Millisecond,
+		MaxMessages:   8,
+		MaxBytes:      1024,
+		MaxWaiters:    4,
+		MaxCachedKeys: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keys := []string{"#a", "#b", "#c", "nick|1", "nick|2", "nick%3", "#d", "#e", "#f", "#g"}
+	var wg sync.WaitGroup
+
+	// Writers across overlapping keys with occasional timeouts and trims.
+	for worker := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 15 {
+				key := keys[(id+i)%len(keys)]
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				_ = m.With(ctx, key, func(c *Conversation) {
+					_ = c.Append([]messages.ChatMessage{
+						{Role: messages.MessageRoleUser, Content: fmt.Sprintf("w%d-m%d", id, i)},
+						{Role: messages.MessageRoleAssistant, Content: "ok"},
+					})
+					c.SetUsage(ContextUsage{EstimatedTokens: i * 10, Budget: 1000})
+				})
+				cancel()
+			}
+		}(worker)
+	}
+
+	// Scratch turns.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 10 {
+				_ = m.WithScratch(context.Background(), func(c *Conversation) {
+					_ = c.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: fmt.Sprintf("scratch-%d", i)}})
+				})
+			}
+		}()
+	}
+
+	// Read-only inspectors & peekers.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 20 {
+				key := keys[i%len(keys)]
+				_, _ = m.Inspect(context.Background(), key)
+				_, _ = m.PeekContextUsage(key)
+				_ = m.Keys()
+			}
+		}()
+	}
+
+	// Concurrent expire sweeps & SetTTL toggles.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 15 {
+			_ = m.expire(context.Background())
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 15 {
+			if i%2 == 0 {
+				m.SetTTL(time.Millisecond)
+			} else {
+				m.SetTTL(time.Hour)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	wg.Wait()
+
+	m.mu.Lock()
+	activeConvs := len(m.convs)
+	activeStored := len(m.convsByStored)
+	recentCount := len(m.recent)
+	m.mu.Unlock()
+	if activeConvs != 0 || activeStored != 0 {
+		t.Fatalf("active maps non-empty after concurrent stress: convs=%d convsByStored=%d", activeConvs, activeStored)
+	}
+	if recentCount > 8 {
+		t.Fatalf("recent LRU exceeded cap 8: got %d", recentCount)
+	}
+
+	// Concurrent Close calls must be idempotent and race-free.
+	var closeWG sync.WaitGroup
+	for range 4 {
+		closeWG.Go(m.Close)
+	}
+	closeWG.Wait()
+}
+
+func TestWithBoundsWaitersAndReleasesCanceledWaiters(t *testing.T) {
+	m := testMemory(t, Config{MaxWaiters: 2})
+
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unlock)
+
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		_ = m.With(context.Background(), "#busy", func(*Conversation) {
+			close(holding)
+			<-release
+		})
+	}()
+	<-holding
+
+	w1Ctx, cancelW1 := context.WithCancel(context.Background())
+	defer cancelW1()
+	w1Done := make(chan error, 1)
+	w2Done := make(chan error, 1)
+	go func() { w1Done <- m.With(w1Ctx, "#busy", func(*Conversation) {}) }()
+	go func() { w2Done <- m.With(context.Background(), "#busy", func(*Conversation) {}) }()
+
+	// Wait deterministically until holder + 2 waiters (refs == 3) are queued.
+	waitRefs := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			m.mu.Lock()
+			c := m.convs["#busy"]
+			refs := 0
+			if c != nil {
+				refs = c.refs
+			}
+			m.mu.Unlock()
+			if refs == want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for #busy refs == %d", want)
+	}
+	waitRefs(3)
+
+	// 3rd waiter must be rejected immediately with ErrConversationBusy without leaking refs.
+	if err := m.With(context.Background(), "#busy", func(*Conversation) {
+		t.Error("overflow caller ran while holder was active")
+	}); !errors.Is(err, ErrConversationBusy) {
+		t.Fatalf("overflow caller err = %v, want ErrConversationBusy", err)
+	}
+
+	// Cancel waiter 1; its slot must be released so a new waiter can queue.
+	cancelW1()
+	if err := <-w1Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+	}
+	waitRefs(2)
+
+	w3Done := make(chan error, 1)
+	go func() { w3Done <- m.With(context.Background(), "#busy", func(*Conversation) {}) }()
+	waitRefs(3)
+
+	unlock()
+	<-holderDone
+	if err := <-w2Done; err != nil {
+		t.Fatalf("waiter 2 failed: %v", err)
+	}
+	if err := <-w3Done; err != nil {
+		t.Fatalf("waiter 3 failed: %v", err)
+	}
+
+	m.mu.Lock()
+	activeConvs, activeStored := len(m.convs), len(m.convsByStored)
+	m.mu.Unlock()
+	if activeConvs != 0 || activeStored != 0 {
+		t.Fatalf("active maps leaked after waiters drained: convs=%d convsByStored=%d", activeConvs, activeStored)
 	}
 }
