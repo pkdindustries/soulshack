@@ -260,13 +260,22 @@ func (h *callbackHandler) clock() time.Time {
 
 func (h *callbackHandler) build() *llm.AgentCallbacks {
 	return &llm.AgentCallbacks{
-		OnReasoning: h.onReasoning,
-		OnContent:   h.onContent,
-		OnToolStart: h.onToolStart,
-		OnToolEnd:   h.onToolEnd,
-		OnComplete:  h.onComplete,
-		OnError:     h.onError,
+		OnAdaptation: h.onAdaptation,
+		OnReasoning:  h.onReasoning,
+		OnContent:    h.onContent,
+		OnToolStart:  h.onToolStart,
+		OnToolEnd:    h.onToolEnd,
+		OnComplete:   h.onComplete,
+		OnError:      h.onError,
 	}
+}
+
+func (h *callbackHandler) onAdaptation(note llm.RequestAdaptation) {
+	loggerFor(h.turn).Info("request_adapted",
+		"feature", note.Feature,
+		"count", note.Count,
+		"message", note.Message,
+	)
 }
 
 func (h *callbackHandler) onComplete(response *messages.ChatMessage) {

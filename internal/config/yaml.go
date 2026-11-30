@@ -52,11 +52,15 @@ type yamlValues struct {
 	subagentMaxPerChat *int
 
 	// Model
-	model          *string
-	maxTokens      *int
-	temperature    *float64
-	thinkingEffort *string
-	stream         *bool
+	model           *string
+	maxTokens       *int
+	temperature     *float64
+	topP            *float64
+	topK            *int
+	minP            *float64
+	presencePenalty *float64
+	thinkingEffort  *string
+	stream          *bool
 
 	// Session
 	chunkMax        *int
@@ -359,6 +363,14 @@ func (y *yamlValues) applyModelKey(key string, v *yaml.Node) error {
 		return y.setInt("maxtokens", &y.maxTokens, v)
 	case "temperature":
 		return y.setFloat("temperature", &y.temperature, v)
+	case "topp", "top_p":
+		return y.setFloat("topp", &y.topP, v)
+	case "topk", "top_k":
+		return y.setInt("topk", &y.topK, v)
+	case "minp", "min_p":
+		return y.setFloat("minp", &y.minP, v)
+	case "presencepenalty", "presence_penalty":
+		return y.setFloat("presencepenalty", &y.presencePenalty, v)
 	case "thinkingeffort":
 		return y.setString("thinkingeffort", &y.thinkingEffort, v)
 	case "stream":
@@ -481,6 +493,14 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 		return y.setInt("maxtokens", &y.maxTokens, v)
 	case "temperature":
 		return y.setFloat("temperature", &y.temperature, v)
+	case "topp", "top_p":
+		return y.setFloat("topp", &y.topP, v)
+	case "topk", "top_k":
+		return y.setInt("topk", &y.topK, v)
+	case "minp", "min_p":
+		return y.setFloat("minp", &y.minP, v)
+	case "presencepenalty", "presence_penalty":
+		return y.setFloat("presencepenalty", &y.presencePenalty, v)
 	case "thinkingeffort":
 		return y.setString("thinkingeffort", &y.thinkingEffort, v)
 	case "stream":
@@ -774,6 +794,46 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				}
 				v := float32(f)
 				agent.Temperature = &v
+			}
+		case "top_p", "topp":
+			if f, ok, err := decodeOptionalFloat("top_p", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("top_p", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				v := f
+				agent.TopP = &v
+			}
+		case "top_k", "topk":
+			if n, ok, err := decodeOptionalInt("top_k", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("top_k", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				v := n
+				agent.TopK = &v
+			}
+		case "min_p", "minp":
+			if f, ok, err := decodeOptionalFloat("min_p", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("min_p", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				v := f
+				agent.MinP = &v
+			}
+		case "presence_penalty", "presencepenalty":
+			if f, ok, err := decodeOptionalFloat("presence_penalty", vNode); err != nil {
+				return AgentConfig{}, err
+			} else if ok {
+				if err := mark("presence_penalty", kNode.Line); err != nil {
+					return AgentConfig{}, err
+				}
+				v := f
+				agent.PresencePenalty = &v
 			}
 		case "tools":
 			if items, ok, err := decodeOptionalStringSlice("tools", vNode); err != nil {

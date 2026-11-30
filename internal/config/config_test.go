@@ -468,3 +468,125 @@ func TestConfigurationValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestSamplingConfigPrecedenceYAMLAndValidation(t *testing.T) {
+	t.Run("defaults are zero", func(t *testing.T) {
+		cfg := parseConfig(t)
+		if cfg.Model.TopP != 0 || cfg.Model.TopK != 0 || cfg.Model.MinP != 0 || cfg.Model.PresencePenalty != 0 {
+			t.Fatalf("default sampling = %+v, want all zero", cfg.Model)
+		}
+	})
+
+	t.Run("precedence CLI > Env > YAML (nested and flat with aliases)", func(t *testing.T) {
+		nested := writeYAML(t, `
+model:
+  topp: 0.9
+  top_k: 40
+  minp: 0.05
+  presence_penalty: 1.25
+`)
+		cfg := parseConfig(t, "--config", nested)
+		if cfg.Model.TopP != 0.9 || cfg.Model.TopK != 40 || cfg.Model.MinP != 0.05 || cfg.Model.PresencePenalty != 1.25 {
+			t.Fatalf("nested YAML sampling = %+v", cfg.Model)
+		}
+
+		flat := writeYAML(t, `
+top_p: 0.85
+topk: 32
+min_p: 0.1
+presencepenalty: -1.5
+`)
+		cfg = parseConfig(t, "--config", flat)
+		if cfg.Model.TopP != 0.85 || cfg.Model.TopK != 32 || cfg.Model.MinP != 0.1 || cfg.Model.PresencePenalty != -1.5 {
+			t.Fatalf("flat YAML sampling = %+v", cfg.Model)
+		}
+
+		t.Setenv("SOULSHACK_TOPP", "0.75")
+		t.Setenv("SOULSHACK_TOPK", "20")
+		t.Setenv("SOULSHACK_MINP", "0.02")
+		t.Setenv("SOULSHACK_PRESENCEPENALTY", "0.5")
+		cfg = parseConfig(t, "--config", flat)
+		if cfg.Model.TopP != 0.75 || cfg.Model.TopK != 20 || cfg.Model.MinP != 0.02 || cfg.Model.PresencePenalty != 0.5 {
+			t.Fatalf("env override sampling = %+v", cfg.Model)
+		}
+
+		cfg = parseConfig(t, "--config", flat,
+			"--topp", "0.95",
+			"--topk", "64",
+			"--minp", "0.08",
+			"--presencepenalty", "-0.75",
+		)
+		if cfg.Model.TopP != 0.95 || cfg.Model.TopK != 64 || cfg.Model.MinP != 0.08 || cfg.Model.PresencePenalty != -0.75 {
+			t.Fatalf("CLI override sampling = %+v", cfg.Model)
+		}
+	})
+
+	t.Run("duplicate sampling aliases rejected", func(t *testing.T) {
+		for _, yml := range []string{
+			"topp: 0.9\ntop_p: 0.8\n",
+			"topk: 40\ntop_k: 20\n",
+			"minp: 0.1\nmin_p: 0.2\n",
+			"presencepenalty: 0.5\npresence_penalty: 1.0\n",
+			"model:\n  topp: 0.9\ntop_p: 0.8\n",
+		} {
+			path := writeYAML(t, yml)
+			if _, err := parseConfigErr("--config", path); err == nil || !strings.Contains(err.Error(), "duplicate setting") {
+				t.Fatalf("YAML %q: err = %v, want duplicate setting", yml, err)
+			}
+		}
+	})
+
+	t.Run("boundaries and invalid values", func(t *testing.T) {
+		cfg := parseConfig(t, "--topp", "1", "--topk", "0", "--minp", "1", "--presencepenalty", "-2")
+		if cfg.Model.TopP != 1 || cfg.Model.TopK != 0 || cfg.Model.MinP != 1 || cfg.Model.PresencePenalty != -2 {
+			t.Fatalf("boundary sampling = %+v", cfg.Model)
+		}
+		cfg = parseConfig(t, "--presencepenalty", "2")
+		if cfg.Model.PresencePenalty != 2 {
+			t.Fatalf("PresencePenalty = %v, want 2", cfg.Model.PresencePenalty)
+		}
+
+		badCLI := []struct {
+			args    []string
+			wantErr string
+		}{
+			{[]string{"--topp", "-0.1"}, "invalid topp"},
+			{[]string{"--topp", "1.1"}, "invalid topp"},
+			{[]string{"--topk", "-1"}, "invalid topk"},
+			{[]string{"--minp", "-0.01"}, "invalid minp"},
+			{[]string{"--minp", "1.01"}, "invalid minp"},
+			{[]string{"--presencepenalty", "-2.1"}, "invalid presencepenalty"},
+			{[]string{"--presencepenalty", "2.1"}, "invalid presencepenalty"},
+		}
+		for _, tc := range badCLI {
+			if _, err := parseConfigErr(tc.args...); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("args %v: err = %v, want %q", tc.args, err, tc.wantErr)
+			}
+		}
+
+		for _, yml := range []string{
+			"topp: .nan\n", "topp: .inf\n",
+			"minp: .nan\n", "minp: -.inf\n",
+			"presencepenalty: .nan\n", "presencepenalty: .inf\n",
+			"topk: 1.5\n",
+		} {
+			path := writeYAML(t, yml)
+			if _, err := parseConfigErr("--config", path); err == nil {
+				t.Fatalf("expected error for YAML %q", yml)
+			}
+		}
+
+		if err := config.ValidateTopP(math.NaN()); err == nil {
+			t.Fatal("ValidateTopP(NaN) should fail")
+		}
+		if err := config.ValidateTopK(-1); err == nil {
+			t.Fatal("ValidateTopK(-1) should fail")
+		}
+		if err := config.ValidateMinP(math.Inf(1)); err == nil {
+			t.Fatal("ValidateMinP(+Inf) should fail")
+		}
+		if err := config.ValidatePresencePenalty(math.Inf(-1)); err == nil {
+			t.Fatal("ValidatePresencePenalty(-Inf) should fail")
+		}
+	})
+}

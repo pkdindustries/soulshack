@@ -143,6 +143,14 @@ type SubagentSpec struct {
 	MaxTokens int
 	// Temperature optionally (non-nil) overrides cfg.Model.Temperature.
 	Temperature *float32
+	// TopP optionally (non-nil) overrides sampling top_p (0 = provider default).
+	TopP *float64
+	// TopK optionally (non-nil) overrides sampling top_k (0 = provider default).
+	TopK *int
+	// MinP optionally (non-nil) overrides sampling min_p (0 = provider default).
+	MinP *float64
+	// PresencePenalty optionally (non-nil) overrides sampling presence_penalty (0 = provider default).
+	PresencePenalty *float64
 	// Tools are allowed names or globs.
 	Tools []string
 	// RestrictTools makes empty Tools fail closed to zero tools; when false and

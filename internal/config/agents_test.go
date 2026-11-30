@@ -525,3 +525,91 @@ func TestNoURLWatcherToolsCLIFlagAdded(t *testing.T) {
 		}
 	}
 }
+
+func TestYAMLAgentsSamplingFieldsValidationAndClone(t *testing.T) {
+	yamlPath := writeYAML(t, `
+agents:
+  tuned:
+    model: "ollama/qwen3"
+    top_p: 0.95
+    top_k: 20
+    min_p: 0.05
+    presence_penalty: 1.5
+  aliases-and-zeros:
+    topp: 0
+    topk: 0
+    minp: 0
+    presencepenalty: 0
+  nulls:
+    top_p: null
+    top_k: null
+    min_p: null
+    presence_penalty: null
+`)
+	cfg := parseConfig(t, "--config", yamlPath)
+	if len(cfg.Agents) != 3 {
+		t.Fatalf("len(Agents) = %d, want 3", len(cfg.Agents))
+	}
+
+	tuned := cfg.Agents[0]
+	if tuned.TopP == nil || *tuned.TopP != 0.95 {
+		t.Fatalf("tuned.TopP = %v, want 0.95", tuned.TopP)
+	}
+	if tuned.TopK == nil || *tuned.TopK != 20 {
+		t.Fatalf("tuned.TopK = %v, want 20", tuned.TopK)
+	}
+	if tuned.MinP == nil || *tuned.MinP != 0.05 {
+		t.Fatalf("tuned.MinP = %v, want 0.05", tuned.MinP)
+	}
+	if tuned.PresencePenalty == nil || *tuned.PresencePenalty != 1.5 {
+		t.Fatalf("tuned.PresencePenalty = %v, want 1.5", tuned.PresencePenalty)
+	}
+
+	zeros := cfg.Agents[1]
+	if zeros.TopP == nil || *zeros.TopP != 0 ||
+		zeros.TopK == nil || *zeros.TopK != 0 ||
+		zeros.MinP == nil || *zeros.MinP != 0 ||
+		zeros.PresencePenalty == nil || *zeros.PresencePenalty != 0 {
+		t.Fatalf("explicit zero overrides must stay non-nil: %+v", zeros)
+	}
+
+	nulls := cfg.Agents[2]
+	if nulls.TopP != nil || nulls.TopK != nil || nulls.MinP != nil || nulls.PresencePenalty != nil {
+		t.Fatalf("null overrides must stay nil: %+v", nulls)
+	}
+
+	// Clone must isolate all sampling pointer fields.
+	cloned := tuned.Clone()
+	*cloned.TopP = 0.1
+	*cloned.TopK = 1
+	*cloned.MinP = 0.2
+	*cloned.PresencePenalty = -1.0
+	if *tuned.TopP != 0.95 || *tuned.TopK != 20 || *tuned.MinP != 0.05 || *tuned.PresencePenalty != 1.5 {
+		t.Fatalf("Clone mutation leaked into original agent: %+v", tuned)
+	}
+
+	badYAML := []struct {
+		name string
+		yml  string
+		want string
+	}{
+		{"duplicate top_p alias", "agents:\n  a:\n    top_p: 0.9\n    topp: 0.8\n", "duplicate setting"},
+		{"duplicate top_k alias", "agents:\n  a:\n    top_k: 40\n    topk: 20\n", "duplicate setting"},
+		{"duplicate min_p alias", "agents:\n  a:\n    min_p: 0.1\n    minp: 0.2\n", "duplicate setting"},
+		{"duplicate presence_penalty alias", "agents:\n  a:\n    presence_penalty: 0.5\n    presencepenalty: 1\n", "duplicate setting"},
+		{"out of range top_p", "agents:\n  a:\n    top_p: 1.5\n", "invalid top_p"},
+		{"negative top_k", "agents:\n  a:\n    top_k: -1\n", "invalid top_k"},
+		{"float top_k", "agents:\n  a:\n    top_k: 1.5\n", "must be an integer"},
+		{"out of range min_p", "agents:\n  a:\n    min_p: -0.1\n", "invalid min_p"},
+		{"out of range presence_penalty", "agents:\n  a:\n    presence_penalty: 2.5\n", "invalid presence_penalty"},
+		{"NaN top_p", "agents:\n  a:\n    top_p: .nan\n", "invalid top_p"},
+	}
+	for _, tc := range badYAML {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeYAML(t, tc.yml)
+			if _, err := parseConfigErr("--config", p); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

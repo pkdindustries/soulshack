@@ -159,6 +159,14 @@ func (m *MockChatContext) WithConversation(conversation *memory.Conversation) *M
 	return m
 }
 
+// WithLogger sets the logger returned by GetLogger.
+func (m *MockChatContext) WithLogger(logger *slog.Logger) *MockChatContext {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logger = logger
+	return m
+}
+
 // WithURLWatcher sets the URLWatcher config flag.
 func (m *MockChatContext) WithURLWatcher(enabled bool) *MockChatContext {
 	m.updateConfig(func(c *config.Configuration) error {

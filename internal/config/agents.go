@@ -59,14 +59,18 @@ func (t AgentTriggerConfig) Clone() AgentTriggerConfig {
 // AgentConfig defines a YAML-configured agent that can be triggered by IRC events
 // and/or delegated to via spawn_agent.
 type AgentConfig struct {
-	Name           string
-	Description    string
-	Model          string
-	Prompt         string
-	ThinkingEffort string
-	MaxTokens      int
-	Temperature    *float32
-	Tools          []string // explicit allowlist (names or path.Match globs); empty/omitted = ZERO tools
+	Name            string
+	Description     string
+	Model           string
+	Prompt          string
+	ThinkingEffort  string
+	MaxTokens       int
+	Temperature     *float32
+	TopP            *float64
+	TopK            *int
+	MinP            *float64
+	PresencePenalty *float64
+	Tools           []string // explicit allowlist (names or path.Match globs); empty/omitted = ZERO tools
 	Timeout        time.Duration
 	MaxConcurrent  int
 	RateBurst      int
@@ -104,6 +108,22 @@ func (a AgentConfig) Clone() AgentConfig {
 	if a.Temperature != nil {
 		v := *a.Temperature
 		cp.Temperature = &v
+	}
+	if a.TopP != nil {
+		v := *a.TopP
+		cp.TopP = &v
+	}
+	if a.TopK != nil {
+		v := *a.TopK
+		cp.TopK = &v
+	}
+	if a.MinP != nil {
+		v := *a.MinP
+		cp.MinP = &v
+	}
+	if a.PresencePenalty != nil {
+		v := *a.PresencePenalty
+		cp.PresencePenalty = &v
 	}
 	if a.Delegate != nil {
 		v := *a.Delegate

@@ -22,7 +22,7 @@ buildGoModule {
     ];
   };
 
-  vendorHash = "sha256-fqach0EXxXBtifzHcPa6wxkkjPjSIJK2YtZkSC7NC6U=";
+  vendorHash = "sha256-G+xjc3OUOfypn3FkxD/lIrGSbcfn7z7sZ1WEmxZAY0c=";
 
   subPackages = [ "cmd/soulshack" ];
 

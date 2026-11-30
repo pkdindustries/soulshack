@@ -557,17 +557,21 @@ func TestSpawnAgentNamedPresetAndStrictToolNarrowing(t *testing.T) {
 
 	presets := []config.AgentConfig{
 		{
-			Name:           "researcher",
-			Description:    "Research preset",
-			Model:          "anthropic/claude-sonnet-4-5",
-			Prompt:         "Research thoroughly.",
-			ThinkingEffort: "high",
-			MaxTokens:      2048,
-			Temperature:    float32Ptr(0.3),
-			Tools:          []string{"web__*", "github__get_pr"},
-			Timeout:        90 * time.Second,
-			Memory:         "channel",
-			Reply:          "direct",
+			Name:            "researcher",
+			Description:     "Research preset",
+			Model:           "anthropic/claude-sonnet-4-5",
+			Prompt:          "Research thoroughly.",
+			ThinkingEffort:  "high",
+			MaxTokens:       2048,
+			Temperature:     float32Ptr(0.3),
+			TopP:            float64Ptr(0.95),
+			TopK:            intPtr(40),
+			MinP:            float64Ptr(0.05),
+			PresencePenalty: float64Ptr(0.75),
+			Tools:           []string{"web__*", "github__get_pr"},
+			Timeout:         90 * time.Second,
+			Memory:          "channel",
+			Reply:           "direct",
 		},
 		{
 			Name:     "strict-fetcher",
@@ -633,6 +637,18 @@ func TestSpawnAgentNamedPresetAndStrictToolNarrowing(t *testing.T) {
 	}
 	if spec.Temperature == nil || *spec.Temperature != 0.3 {
 		t.Errorf("Temperature = %v", spec.Temperature)
+	}
+	if spec.TopP == nil || *spec.TopP != 0.95 {
+		t.Errorf("TopP = %v, want 0.95", spec.TopP)
+	}
+	if spec.TopK == nil || *spec.TopK != 40 {
+		t.Errorf("TopK = %v, want 40", spec.TopK)
+	}
+	if spec.MinP == nil || *spec.MinP != 0.05 {
+		t.Errorf("MinP = %v, want 0.05", spec.MinP)
+	}
+	if spec.PresencePenalty == nil || *spec.PresencePenalty != 0.75 {
+		t.Errorf("PresencePenalty = %v, want 0.75", spec.PresencePenalty)
 	}
 	if !spec.RestrictTools || len(spec.Tools) != 2 {
 		t.Errorf("Tools=%v RestrictTools=%v", spec.Tools, spec.RestrictTools)
@@ -719,5 +735,33 @@ func TestSpawnAgentNamedPresetAndStrictToolNarrowing(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for len(tracker.List()) > 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func float64Ptr(v float64) *float64 { return &v }
+func intPtr(v int) *int             { return &v }
+
+func TestLaunchRejectsInvalidSamplingSynchronously(t *testing.T) {
+	_, ctx, _, tracker := newFixture(t)
+	cases := []struct {
+		name string
+		req  LaunchRequest
+	}{
+		{"top_p", LaunchRequest{Task: "hi", TopP: float64Ptr(1.2), RestrictTools: true}},
+		{"top_k", LaunchRequest{Task: "hi", TopK: intPtr(-1), RestrictTools: true}},
+		{"min_p", LaunchRequest{Task: "hi", MinP: float64Ptr(-0.1), RestrictTools: true}},
+		{"presence_penalty", LaunchRequest{Task: "hi", PresencePenalty: float64Ptr(3.0), RestrictTools: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			finished := false
+			tc.req.OnFinish = func() { finished = true }
+			if _, err := Launch(ctx, tracker, tc.req); err == nil {
+				t.Fatalf("Launch(%s) succeeded, want error", tc.name)
+			}
+			if !finished {
+				t.Fatalf("Launch(%s) did not invoke OnFinish on error", tc.name)
+			}
+		})
 	}
 }

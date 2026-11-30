@@ -409,6 +409,114 @@ func TestRunSubagentOverridesAndHistory(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for negative MaxTokens")
 	}
+	badTopP := 1.5
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "x", TopP: &badTopP, RestrictTools: true, Config: sys.GetConfig(),
+	}); err == nil {
+		t.Fatal("expected error for invalid TopP")
+	}
+	badTopK := -1
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "x", TopK: &badTopK, RestrictTools: true, Config: sys.GetConfig(),
+	}); err == nil {
+		t.Fatal("expected error for invalid TopK")
+	}
+	badMinP := -0.1
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "x", MinP: &badMinP, RestrictTools: true, Config: sys.GetConfig(),
+	}); err == nil {
+		t.Fatal("expected error for invalid MinP")
+	}
+	badPenalty := 2.5
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "x", PresencePenalty: &badPenalty, RestrictTools: true, Config: sys.GetConfig(),
+	}); err == nil {
+		t.Fatal("expected error for invalid PresencePenalty")
+	}
+}
+
+func TestRunSubagentSamplingInheritanceAndOverrides(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	parentSampling := polly.Sampling{TopP: 0.9, TopK: 40, MinP: 0.05, PresencePenalty: 1.0}
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "ollama/parent"
+		c.Model.TopP = parentSampling.TopP
+		c.Model.TopK = parentSampling.TopK
+		c.Model.MinP = parentSampling.MinP
+		c.Model.PresencePenalty = parentSampling.PresencePenalty
+		c.Bot.SubagentModel = ""
+	})
+
+	var seen polly.Sampling
+	model := &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+		seen = req.Sampling
+		return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+	})}
+
+	// 1. Child on the parent's model inherits parent sampling.
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "same model", RestrictTools: true, Config: sys.GetConfig(),
+	}); err != nil {
+		t.Fatalf("same-model RunSubagent failed: %v", err)
+	}
+	if seen != parentSampling {
+		t.Fatalf("same-model sampling = %+v, want %+v", seen, parentSampling)
+	}
+
+	// 2. Child on the parent's model can explicitly reset one param to 0 (provider default) while keeping the rest.
+	zeroFloat := 0.0
+	overrideTopK := 20
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "same model partial override", TopP: &zeroFloat, TopK: &overrideTopK, RestrictTools: true, Config: sys.GetConfig(),
+	}); err != nil {
+		t.Fatalf("partial-override RunSubagent failed: %v", err)
+	}
+	wantPartial := polly.Sampling{TopP: 0, TopK: 20, MinP: 0.05, PresencePenalty: 1.0}
+	if seen != wantPartial {
+		t.Fatalf("partial-override sampling = %+v, want %+v", seen, wantPartial)
+	}
+
+	// 3. Child on a different model does NOT inherit parent sampling (starts at provider defaults).
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "other model", Model: "ollama/other", RestrictTools: true, Config: sys.GetConfig(),
+	}); err != nil {
+		t.Fatalf("other-model RunSubagent failed: %v", err)
+	}
+	if !seen.IsZero() {
+		t.Fatalf("other-model sampling = %+v, want zero", seen)
+	}
+
+	// 4. Child using a different SubagentModel also clears inherited parent sampling.
+	cfgWithSubModel := sys.GetConfig()
+	cfgWithSubModel.Bot.SubagentModel = "ollama/sub"
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task: "subagentmodel", RestrictTools: true, Config: cfgWithSubModel,
+	}); err != nil {
+		t.Fatalf("subagentmodel RunSubagent failed: %v", err)
+	}
+	if !seen.IsZero() {
+		t.Fatalf("subagentmodel sampling = %+v, want zero", seen)
+	}
+
+	// 5. Child on a different model WITH explicit sampling overrides applies only its own values.
+	customTopP, customMinP, customPenalty := 0.85, 0.02, -0.5
+	customTopK := 16
+	if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+		Task:            "other model explicit sampling",
+		Model:           "ollama/other",
+		TopP:            &customTopP,
+		TopK:            &customTopK,
+		MinP:            &customMinP,
+		PresencePenalty: &customPenalty,
+		RestrictTools:   true,
+		Config:          sys.GetConfig(),
+	}); err != nil {
+		t.Fatalf("other-model explicit RunSubagent failed: %v", err)
+	}
+	wantExplicit := polly.Sampling{TopP: 0.85, TopK: 16, MinP: 0.02, PresencePenalty: -0.5}
+	if seen != wantExplicit {
+		t.Fatalf("other-model explicit sampling = %+v, want %+v", seen, wantExplicit)
+	}
 }
 
 func TestRunSubagentRestrictToolsAndSnapshotIsolation(t *testing.T) {

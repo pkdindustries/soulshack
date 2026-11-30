@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"pkdindustries/soulshack/internal/config"
@@ -34,6 +35,10 @@ var configFields = map[string]configField{
 	"stream":             boolSetting(func(c *settings) *bool { return &c.Model.Stream }),
 	"maxtokens":          intSetting(func(c *settings) *int { return &c.Model.MaxTokens }, 1),
 	"temperature":        floatSetting(func(c *settings) *float32 { return &c.Model.Temperature }, config.ValidateTemperature),
+	"topp":               samplingFloatSetting(func(c *settings) *float64 { return &c.Model.TopP }, config.ValidateTopP),
+	"topk":               samplingIntSetting(func(c *settings) *int { return &c.Model.TopK }, config.ValidateTopK),
+	"minp":               samplingFloatSetting(func(c *settings) *float64 { return &c.Model.MinP }, config.ValidateMinP),
+	"presencepenalty":    samplingFloatSetting(func(c *settings) *float64 { return &c.Model.PresencePenalty }, config.ValidatePresencePenalty),
 	"openaiurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OpenAIURL })),
 	"ollamaurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OllamaURL })),
 	"ollamakey":          secretSetting(func(c *settings) *string { return &c.API.OllamaKey }),
@@ -150,6 +155,57 @@ func floatSetting(get func(*settings) *float32, check func(float64) error) confi
 		}
 		return float32(parsed), nil
 	}, func(f float32) string { return strconv.FormatFloat(float64(f), 'f', 6, 32) })
+}
+
+func samplingFloatSetting(get func(*settings) *float64, check func(float64) error) configField {
+	return valueSetting(get, func(v string) (float64, error) {
+		if strings.EqualFold(v, "default") {
+			return 0, nil
+		}
+		parsed, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, errFloat
+		}
+		if check != nil {
+			if err := check(parsed); err != nil {
+				return 0, err
+			}
+		} else if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return 0, errFloat
+		}
+		if parsed == 0 {
+			parsed = 0 // normalize -0.0
+		}
+		return parsed, nil
+	}, func(f float64) string {
+		if f == 0 {
+			return "default"
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64)
+	})
+}
+
+func samplingIntSetting(get func(*settings) *int, check func(int) error) configField {
+	return valueSetting(get, func(v string) (int, error) {
+		if strings.EqualFold(v, "default") {
+			return 0, nil
+		}
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, errInteger
+		}
+		if check != nil {
+			if err := check(parsed); err != nil {
+				return 0, err
+			}
+		}
+		return parsed, nil
+	}, func(n int) string {
+		if n == 0 {
+			return "default"
+		}
+		return strconv.Itoa(n)
+	})
 }
 
 func checkedDurationSetting(get func(*settings) *time.Duration, check func(time.Duration) error) configField {

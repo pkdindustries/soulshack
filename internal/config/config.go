@@ -60,11 +60,15 @@ type BotConfig struct {
 }
 
 type ModelConfig struct {
-	Model          string
-	MaxTokens      int
-	Temperature    float32
-	ThinkingEffort string // off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget
-	Stream         bool   // true = streaming (default), false = non-streaming
+	Model           string
+	MaxTokens       int
+	Temperature     float32
+	TopP            float64 // 0 = provider default (0-1)
+	TopK            int     // 0 = provider default (>= 0)
+	MinP            float64 // 0 = provider default (0-1)
+	PresencePenalty float64 // 0 = provider default (-2 to 2)
+	ThinkingEffort  string  // off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget
+	Stream          bool    // true = streaming (default), false = non-streaming
 }
 
 type SessionConfig struct {
@@ -158,6 +162,10 @@ func GetFlags() []cli.Flag {
 		&cli.StringFlag{Name: "model", Value: "ollama/llama3.2", Usage: "model to be used for responses", Sources: envSrc("SOULSHACK_MODEL")},
 		&cli.DurationFlag{Name: "apitimeout", Aliases: []string{"t"}, Value: time.Minute * 5, Usage: "timeout for each completion request", Sources: envSrc("SOULSHACK_APITIMEOUT")},
 		&cli.FloatFlag{Name: "temperature", Value: 0.7, Usage: "temperature for the completion", Sources: envSrc("SOULSHACK_TEMPERATURE")},
+		&cli.FloatFlag{Name: "topp", Value: 0, Usage: "nucleus sampling top_p, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_TOPP")},
+		&cli.IntFlag{Name: "topk", Value: 0, Usage: "sample from the k likeliest tokens (0 = provider default)", Sources: envSrc("SOULSHACK_TOPK")},
+		&cli.FloatFlag{Name: "minp", Value: 0, Usage: "min-p sampling floor, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_MINP")},
+		&cli.FloatFlag{Name: "presencepenalty", Value: 0, Usage: "presence penalty, -2 to 2 (0 = provider default)", Sources: envSrc("SOULSHACK_PRESENCEPENALTY")},
 		&cli.StringFlag{Name: "thinkingeffort", Value: "off", Usage: "thinking effort: off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget", Sources: envSrc("SOULSHACK_THINKINGEFFORT")},
 		&cli.BoolFlag{Name: "stream", Value: true, Usage: "enable streaming responses", Sources: envSrc("SOULSHACK_STREAM")},
 		&cli.StringSliceFlag{Name: "tool", Usage: "tools to load (shell scripts, MCP server JSON files, or native tools like irc__op)", Sources: envSrc("SOULSHACK_TOOL")},
@@ -242,11 +250,15 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 			SubagentMaxPerChat: resolveInt(c, "subagentmaxperchat", y.subagentMaxPerChat),
 		},
 		Model: &ModelConfig{
-			Model:          resolveString(c, "model", y.model),
-			MaxTokens:      resolveInt(c, "maxtokens", y.maxTokens),
-			Temperature:    float32(resolveFloat(c, "temperature", y.temperature)),
-			ThinkingEffort: resolveString(c, "thinkingeffort", y.thinkingEffort),
-			Stream:         resolveBool(c, "stream", y.stream),
+			Model:           resolveString(c, "model", y.model),
+			MaxTokens:       resolveInt(c, "maxtokens", y.maxTokens),
+			Temperature:     float32(resolveFloat(c, "temperature", y.temperature)),
+			TopP:            resolveFloat(c, "topp", y.topP),
+			TopK:            resolveInt(c, "topk", y.topK),
+			MinP:            resolveFloat(c, "minp", y.minP),
+			PresencePenalty: resolveFloat(c, "presencepenalty", y.presencePenalty),
+			ThinkingEffort:  resolveString(c, "thinkingeffort", y.thinkingEffort),
+			Stream:          resolveBool(c, "stream", y.stream),
 		},
 		Session: &SessionConfig{
 			ChunkMax:   resolveInt(c, "chunkmax", y.chunkMax),

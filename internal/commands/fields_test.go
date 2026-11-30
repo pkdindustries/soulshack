@@ -105,6 +105,24 @@ func TestConfigFieldsRejectWithExplanation(t *testing.T) {
 		{"temperature", "NaN", "finite"},
 		{"temperature", "+Inf", "finite"},
 		{"temperature", "-Inf", "finite"},
+		{"topp", "bad", "valid float"},
+		{"topp", "-0.1", "between 0 and 1"},
+		{"topp", "1.5", "between 0 and 1"},
+		{"topp", "NaN", "finite"},
+		{"topp", "+Inf", "finite"},
+		{"topk", "many", "valid integer"},
+		{"topk", "1.5", "valid integer"},
+		{"topk", "-1", "non-negative integer"},
+		{"minp", "bad", "valid float"},
+		{"minp", "-0.1", "between 0 and 1"},
+		{"minp", "1.5", "between 0 and 1"},
+		{"minp", "NaN", "finite"},
+		{"minp", "-Inf", "finite"},
+		{"presencepenalty", "bad", "valid float"},
+		{"presencepenalty", "-2.5", "between -2 and 2"},
+		{"presencepenalty", "2.5", "between -2 and 2"},
+		{"presencepenalty", "NaN", "finite"},
+		{"presencepenalty", "+Inf", "finite"},
 		{"apitimeout", "0s", "positive duration"},
 		{"apitimeout", "-5m", "positive duration"},
 		{"sessionduration", "10", "valid duration"},
@@ -127,5 +145,60 @@ func TestConfigFieldsRejectWithExplanation(t *testing.T) {
 				t.Errorf("reply %q does not explain the value (want %q)", reply, tt.want)
 			}
 		})
+	}
+}
+
+func TestSamplingFieldsSetGetAndDefault(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	ctx := mocktest.NewTurnContext(t, sys, "test").WithAdmin(true)
+
+	cases := []struct {
+		key       string
+		setVal    string
+		wantShown string
+	}{
+		{"topp", "0.95", "0.95"},
+		{"topk", "40", "40"},
+		{"minp", "0.05", "0.05"},
+		{"presencepenalty", "-1.25", "-1.25"},
+	}
+
+	for _, tc := range cases {
+		// Initially default.
+		ctx.WithArgs("/get", tc.key)
+		(&GetCommand{}).Execute(ctx.Turn())
+		if got, want := ctx.LastReply(), tc.key+": default"; got != want {
+			t.Fatalf("/get %s initial = %q, want %q", tc.key, got, want)
+		}
+
+		// Set explicit value.
+		ctx.WithArgs("/set", tc.key, tc.setVal)
+		(&SetCommand{}).Execute(ctx.Turn())
+		if got, want := ctx.LastReply(), tc.key+" set to: "+tc.wantShown; got != want {
+			t.Fatalf("/set %s %s = %q, want %q", tc.key, tc.setVal, got, want)
+		}
+
+		// Clear back with "default".
+		ctx.WithArgs("/set", tc.key, "default")
+		(&SetCommand{}).Execute(ctx.Turn())
+		if got, want := ctx.LastReply(), tc.key+" set to: default"; got != want {
+			t.Fatalf("/set %s default = %q, want %q", tc.key, got, want)
+		}
+
+		// Set again and clear with "0".
+		ctx.WithArgs("/set", tc.key, tc.setVal)
+		(&SetCommand{}).Execute(ctx.Turn())
+		ctx.WithArgs("/set", tc.key, "0")
+		(&SetCommand{}).Execute(ctx.Turn())
+		if got, want := ctx.LastReply(), tc.key+" set to: default"; got != want {
+			t.Fatalf("/set %s 0 = %q, want %q", tc.key, got, want)
+		}
+	}
+
+	// Negative zero normalizes to default.
+	ctx.WithArgs("/set", "topp", "-0")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "topp set to: default" {
+		t.Fatalf("/set topp -0 = %q, want topp set to: default", got)
 	}
 }

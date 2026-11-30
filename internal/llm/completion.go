@@ -66,8 +66,14 @@ func NewCompletionRequest(config *config.Configuration, history []messages.ChatM
 		// Polly compacts the request, not the stored transcript, to this.
 		MaxContextTokens: budget,
 		Temperature:      llm.Float32Ptr(config.Model.Temperature),
-		Tools:            tools,
-		ThinkingEffort:   thinkingEffort,
+		Sampling: llm.Sampling{
+			TopP:            config.Model.TopP,
+			TopK:            config.Model.TopK,
+			MinP:            config.Model.MinP,
+			PresencePenalty: config.Model.PresencePenalty,
+		},
+		Tools:          tools,
+		ThinkingEffort: thinkingEffort,
 	}
 
 	if !config.Model.Stream {

@@ -45,14 +45,18 @@ type LaunchResult = subagent.Result
 // LaunchRequest configures a background child agent run initiated either by
 // spawn_agent or by an IRC event trigger (AgentBehavior).
 type LaunchRequest struct {
-	Task           string
-	Label          string
-	Model          string
-	Prompt         string
-	ThinkingEffort string
-	MaxTokens      int
-	Temperature    *float32
-	Tools          []string
+	Task            string
+	Label           string
+	Model           string
+	Prompt          string
+	ThinkingEffort  string
+	MaxTokens       int
+	Temperature     *float32
+	TopP            *float64
+	TopK            *int
+	MinP            *float64
+	PresencePenalty *float64
+	Tools           []string
 	RestrictTools  bool
 	Timeout        time.Duration
 	Memory         string // "" or "scratch" (default) | "channel"
@@ -227,6 +231,22 @@ func buildSpawnLaunchRequest(chat core.ChatContextInterface, task string, args t
 		if preset.Temperature != nil {
 			v := *preset.Temperature
 			req.Temperature = &v
+		}
+		if preset.TopP != nil {
+			v := *preset.TopP
+			req.TopP = &v
+		}
+		if preset.TopK != nil {
+			v := *preset.TopK
+			req.TopK = &v
+		}
+		if preset.MinP != nil {
+			v := *preset.MinP
+			req.MinP = &v
+		}
+		if preset.PresencePenalty != nil {
+			v := *preset.PresencePenalty
+			req.PresencePenalty = &v
 		}
 		req.Tools = slices.Clone(preset.Tools)
 		req.RestrictTools = true
@@ -533,6 +553,46 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 		temp = &v
 	}
 
+	var topP *float64
+	if req.TopP != nil {
+		if err := config.ValidateTopP(*req.TopP); err != nil {
+			finish()
+			return LaunchResult{}, fmt.Errorf("invalid top_p: %w", err)
+		}
+		v := *req.TopP
+		topP = &v
+	}
+
+	var topK *int
+	if req.TopK != nil {
+		if err := config.ValidateTopK(*req.TopK); err != nil {
+			finish()
+			return LaunchResult{}, fmt.Errorf("invalid top_k: %w", err)
+		}
+		v := *req.TopK
+		topK = &v
+	}
+
+	var minP *float64
+	if req.MinP != nil {
+		if err := config.ValidateMinP(*req.MinP); err != nil {
+			finish()
+			return LaunchResult{}, fmt.Errorf("invalid min_p: %w", err)
+		}
+		v := *req.MinP
+		minP = &v
+	}
+
+	var presencePenalty *float64
+	if req.PresencePenalty != nil {
+		if err := config.ValidatePresencePenalty(*req.PresencePenalty); err != nil {
+			finish()
+			return LaunchResult{}, fmt.Errorf("invalid presence_penalty: %w", err)
+		}
+		v := *req.PresencePenalty
+		presencePenalty = &v
+	}
+
 	if req.Timeout < 0 {
 		finish()
 		return LaunchResult{}, fmt.Errorf("invalid timeout: must be non-negative, got %s", req.Timeout)
@@ -579,14 +639,18 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	}
 
 	spec := core.SubagentSpec{
-		Task:           task,
-		Label:          label,
-		Model:          model,
-		Prompt:         req.Prompt,
-		ThinkingEffort: thinkingEffort,
-		MaxTokens:      req.MaxTokens,
-		Temperature:    temp,
-		Tools:          reqTools,
+		Task:            task,
+		Label:           label,
+		Model:           model,
+		Prompt:          req.Prompt,
+		ThinkingEffort:  thinkingEffort,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     temp,
+		TopP:            topP,
+		TopK:            topK,
+		MinP:            minP,
+		PresencePenalty: presencePenalty,
+		Tools:           reqTools,
 		RestrictTools:  req.RestrictTools,
 		Timeout:        req.Timeout,
 		History:        history,

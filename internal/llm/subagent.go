@@ -133,6 +133,12 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 	if model := childModel(spec); model != "" {
 		req.Model = model
 	}
+	// Sampling controls are tuned to the parent's model. A child running on a
+	// different model starts at provider defaults unless it explicitly overrides
+	// sampling controls (matching polly's swarm and compaction rules).
+	if req.Model != cfg.Model.Model {
+		req.Sampling = llm.Sampling{}
+	}
 	if strings.TrimSpace(spec.ThinkingEffort) != "" {
 		effort, err := llm.ParseThinkingEffort(spec.ThinkingEffort)
 		if err != nil {
@@ -151,6 +157,30 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 			return core.SubagentResult{}, fmt.Errorf("invalid subagent temperature: %w", err)
 		}
 		req.Temperature = llm.Float32Ptr(*spec.Temperature)
+	}
+	if spec.TopP != nil {
+		if err := config.ValidateTopP(*spec.TopP); err != nil {
+			return core.SubagentResult{}, fmt.Errorf("invalid subagent top_p: %w", err)
+		}
+		req.Sampling.TopP = *spec.TopP
+	}
+	if spec.TopK != nil {
+		if err := config.ValidateTopK(*spec.TopK); err != nil {
+			return core.SubagentResult{}, fmt.Errorf("invalid subagent top_k: %w", err)
+		}
+		req.Sampling.TopK = *spec.TopK
+	}
+	if spec.MinP != nil {
+		if err := config.ValidateMinP(*spec.MinP); err != nil {
+			return core.SubagentResult{}, fmt.Errorf("invalid subagent min_p: %w", err)
+		}
+		req.Sampling.MinP = *spec.MinP
+	}
+	if spec.PresencePenalty != nil {
+		if err := config.ValidatePresencePenalty(*spec.PresencePenalty); err != nil {
+			return core.SubagentResult{}, fmt.Errorf("invalid subagent presence_penalty: %w", err)
+		}
+		req.Sampling.PresencePenalty = *spec.PresencePenalty
 	}
 	req.BaseURL = baseURLForModel(req.Model, cfg.API)
 
@@ -184,6 +214,13 @@ func subagentCallbacks(logger *slog.Logger, verbose bool) *llm.AgentCallbacks {
 	var toolCount atomic.Int64
 
 	return &llm.AgentCallbacks{
+		OnAdaptation: func(note llm.RequestAdaptation) {
+			logger.Info("subagent_request_adapted",
+				"feature", note.Feature,
+				"count", note.Count,
+				"message", note.Message,
+			)
+		},
 		OnToolStart: func(calls []messages.ChatMessageToolCall) {
 			toolCount.Add(int64(len(calls)))
 			for _, tc := range calls {

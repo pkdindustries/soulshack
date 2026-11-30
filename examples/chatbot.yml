@@ -48,6 +48,10 @@ model: anthropic/claude-sonnet-4-5-20250929
 # Generation parameters
 maxtokens: 20000                # Maximum response length
 temperature: 1.0                # 0.0-2.0, higher = more creative
+# topp: 0                       # Nucleus sampling top_p, 0-1 (0 = provider default; alias: top_p)
+# topk: 0                       # Sample from k likeliest tokens (0 = provider default; alias: top_k)
+# minp: 0                       # Min-p sampling floor, 0-1 (0 = provider default; alias: min_p)
+# presencepenalty: 0            # Presence penalty, -2 to 2 (0 = provider default; alias: presence_penalty)
 # apitimeout: 5m                # API request timeout
 
 # Thinking/reasoning mode for models that support it (Claude, o1, DeepSeek, etc.)

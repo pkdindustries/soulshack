@@ -20,6 +20,8 @@ import (
 
 func boolPtr(v bool) *bool          { return &v }
 func float32Ptr(v float32) *float32 { return &v }
+func float64Ptr(v float64) *float64 { return &v }
+func intPtr(v int) *int             { return &v }
 
 func TestNewAgentBehaviorValidationAndMetadata(t *testing.T) {
 	t.Run("deduplicates events and sets name", func(t *testing.T) {
@@ -368,17 +370,21 @@ func TestAgentBehaviorExecutionWiringUnprivilegedAndZeroToolsDefault(t *testing.
 	})
 
 	ab, err := NewAgentBehavior(config.AgentConfig{
-		Name:           "summarizer",
-		Model:          "anthropic/claude-haiku-4-5",
-		Prompt:         "Summarize in one line.",
-		ThinkingEffort: "low",
-		MaxTokens:      512,
-		Temperature:    float32Ptr(0.2),
-		Tools:          nil, // omitted => ZERO tools via RestrictTools=true
-		Timeout:        30 * time.Second,
-		Memory:         "scratch",
-		Reply:          "direct",
-		Triggers:       []config.AgentTriggerConfig{{Command: "!sum"}},
+		Name:            "summarizer",
+		Model:           "anthropic/claude-haiku-4-5",
+		Prompt:          "Summarize in one line.",
+		ThinkingEffort:  "low",
+		MaxTokens:       512,
+		Temperature:     float32Ptr(0.2),
+		TopP:            float64Ptr(0.9),
+		TopK:            intPtr(32),
+		MinP:            float64Ptr(0.05),
+		PresencePenalty: float64Ptr(0.5),
+		Tools:           nil, // omitted => ZERO tools via RestrictTools=true
+		Timeout:         30 * time.Second,
+		Memory:          "scratch",
+		Reply:           "direct",
+		Triggers:        []config.AgentTriggerConfig{{Command: "!sum"}},
 	}, tracker)
 	if err != nil {
 		t.Fatal(err)
@@ -407,6 +413,18 @@ func TestAgentBehaviorExecutionWiringUnprivilegedAndZeroToolsDefault(t *testing.
 	}
 	if gotSpec.Temperature == nil || *gotSpec.Temperature != 0.2 {
 		t.Errorf("Temperature = %v, want 0.2", gotSpec.Temperature)
+	}
+	if gotSpec.TopP == nil || *gotSpec.TopP != 0.9 {
+		t.Errorf("TopP = %v, want 0.9", gotSpec.TopP)
+	}
+	if gotSpec.TopK == nil || *gotSpec.TopK != 32 {
+		t.Errorf("TopK = %v, want 32", gotSpec.TopK)
+	}
+	if gotSpec.MinP == nil || *gotSpec.MinP != 0.05 {
+		t.Errorf("MinP = %v, want 0.05", gotSpec.MinP)
+	}
+	if gotSpec.PresencePenalty == nil || *gotSpec.PresencePenalty != 0.5 {
+		t.Errorf("PresencePenalty = %v, want 0.5", gotSpec.PresencePenalty)
 	}
 	if gotSpec.Timeout != 30*time.Second {
 		t.Errorf("Timeout = %v, want 30s", gotSpec.Timeout)

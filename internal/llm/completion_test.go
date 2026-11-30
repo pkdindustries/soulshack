@@ -1,10 +1,17 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
+	polly "github.com/alexschlessinger/pollytool/llm"
+	"github.com/alexschlessinger/pollytool/messages"
+
+	"pkdindustries/soulshack/internal/config"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -123,4 +130,69 @@ func TestComplete_NoLeakedGoroutines(t *testing.T) {
 
 	// If we reach here without hanging, goroutines cleaned up properly
 	// (This is a basic sanity check - more thorough testing would use runtime.NumGoroutine)
+}
+
+func TestComplete_PropagatesSampling(t *testing.T) {
+	mockSys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, mockSys, func(c *config.Configuration) {
+		c.Model.TopP = 0.92
+		c.Model.TopK = 40
+		c.Model.MinP = 0.05
+		c.Model.PresencePenalty = 1.25
+	})
+	mockLLM := &mocktest.MockLLM{Responses: []string{"ok"}}
+	mockSys.LLM = mockLLM
+
+	mockCtx := mocktest.NewMockContext().
+		WithSystem(mockSys).
+		WithConversation(mockSys.Conversation(t, "test")).
+		WithArgs("hello")
+
+	for range Complete(mockCtx.Turn(), "test message").Chunks {
+	}
+
+	if mockLLM.LastRequest == nil {
+		t.Fatal("no completion request captured")
+	}
+	want := polly.Sampling{TopP: 0.92, TopK: 40, MinP: 0.05, PresencePenalty: 1.25}
+	if mockLLM.LastRequest.Sampling != want {
+		t.Fatalf("Sampling = %+v, want %+v", mockLLM.LastRequest.Sampling, want)
+	}
+}
+
+func TestPollyLLM_LogsSamplingAdaptation(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "anthropic/claude-sonnet-4-5"
+		c.Model.MinP = 0.05
+	})
+	var seen *polly.CompletionRequest
+	sys.LLM = &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+		cp := *req
+		seen = &cp
+		return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+	})}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx := mocktest.NewMockContext().
+		WithSystem(sys).
+		WithConversation(sys.Conversation(t, "test")).
+		WithLogger(logger)
+
+	stream := Complete(ctx.Turn(), "hello")
+	for range stream.Chunks {
+	}
+	if err := <-stream.Done; err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if seen == nil {
+		t.Fatal("model did not receive request")
+	}
+	if seen.Sampling.MinP != 0 {
+		t.Fatalf("expected polly Prepare to omit min_p for anthropic, got %+v", seen.Sampling)
+	}
+	if !strings.Contains(logs.String(), "request_adapted") || !strings.Contains(logs.String(), "min_p") {
+		t.Fatalf("expected request_adapted log for min_p, got:\n%s", logs.String())
+	}
 }

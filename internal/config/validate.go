@@ -84,6 +84,18 @@ func (c *Configuration) Validate() error {
 	if err := ValidateTemperature(float64(c.Model.Temperature)); err != nil {
 		errs = append(errs, fmt.Errorf("invalid temperature: %w", err))
 	}
+	if err := ValidateTopP(c.Model.TopP); err != nil {
+		errs = append(errs, fmt.Errorf("invalid topp: %w", err))
+	}
+	if err := ValidateTopK(c.Model.TopK); err != nil {
+		errs = append(errs, fmt.Errorf("invalid topk: %w", err))
+	}
+	if err := ValidateMinP(c.Model.MinP); err != nil {
+		errs = append(errs, fmt.Errorf("invalid minp: %w", err))
+	}
+	if err := ValidatePresencePenalty(c.Model.PresencePenalty); err != nil {
+		errs = append(errs, fmt.Errorf("invalid presencepenalty: %w", err))
+	}
 	if err := ValidateThinkingEffort(c.Model.ThinkingEffort); err != nil {
 		errs = append(errs, fmt.Errorf("invalid thinkingeffort: %w", err))
 	}
@@ -176,6 +188,47 @@ func ValidateTemperature(v float64) error {
 	}
 	if v < 0 || v > 2 {
 		return fmt.Errorf("provide a float between 0 and 2, got %g", v)
+	}
+	return nil
+}
+
+// ValidateTopP checks that top_p is finite and in [0, 1] (0 = provider default).
+func ValidateTopP(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return errors.New("must be a finite number between 0 and 1")
+	}
+	if v < 0 || v > 1 {
+		return fmt.Errorf("provide a float between 0 and 1 (0 = provider default), got %g", v)
+	}
+	return nil
+}
+
+// ValidateTopK checks that top_k is non-negative (0 = provider default).
+func ValidateTopK(n int) error {
+	if n < 0 {
+		return fmt.Errorf("provide a non-negative integer (0 = provider default), got %d", n)
+	}
+	return nil
+}
+
+// ValidateMinP checks that min_p is finite and in [0, 1] (0 = provider default).
+func ValidateMinP(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return errors.New("must be a finite number between 0 and 1")
+	}
+	if v < 0 || v > 1 {
+		return fmt.Errorf("provide a float between 0 and 1 (0 = provider default), got %g", v)
+	}
+	return nil
+}
+
+// ValidatePresencePenalty checks that presence_penalty is finite and in [-2, 2] (0 = provider default).
+func ValidatePresencePenalty(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return errors.New("must be a finite number between -2 and 2")
+	}
+	if v < -2 || v > 2 {
+		return fmt.Errorf("provide a float between -2 and 2 (0 = provider default), got %g", v)
 	}
 	return nil
 }
@@ -408,6 +461,26 @@ func ValidateAgentConfig(a AgentConfig) error {
 	if a.Temperature != nil {
 		if err := ValidateTemperature(float64(*a.Temperature)); err != nil {
 			errs = append(errs, fmt.Errorf("invalid temperature: %w", err))
+		}
+	}
+	if a.TopP != nil {
+		if err := ValidateTopP(*a.TopP); err != nil {
+			errs = append(errs, fmt.Errorf("invalid top_p: %w", err))
+		}
+	}
+	if a.TopK != nil {
+		if err := ValidateTopK(*a.TopK); err != nil {
+			errs = append(errs, fmt.Errorf("invalid top_k: %w", err))
+		}
+	}
+	if a.MinP != nil {
+		if err := ValidateMinP(*a.MinP); err != nil {
+			errs = append(errs, fmt.Errorf("invalid min_p: %w", err))
+		}
+	}
+	if a.PresencePenalty != nil {
+		if err := ValidatePresencePenalty(*a.PresencePenalty); err != nil {
+			errs = append(errs, fmt.Errorf("invalid presence_penalty: %w", err))
 		}
 	}
 	for _, pattern := range a.Tools {

@@ -173,6 +173,10 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--model` | `ollama/llama3.2` | `SOULSHACK_MODEL` | LLM model (`provider/name`) |
 | `--maxtokens` | `16384` | `SOULSHACK_MAXTOKENS` | Max tokens per response |
 | `--temperature` | `0.7` | `SOULSHACK_TEMPERATURE` | Sampling temperature (0–2) |
+| `--topp` | `0` | `SOULSHACK_TOPP` | Nucleus sampling `top_p`, 0–1 (`0` = provider default) |
+| `--topk` | `0` | `SOULSHACK_TOPK` | Sample from the `k` likeliest tokens (`0` = provider default) |
+| `--minp` | `0` | `SOULSHACK_MINP` | Min-p sampling floor, 0–1 (`0` = provider default) |
+| `--presencepenalty` | `0` | `SOULSHACK_PRESENCEPENALTY` | Presence penalty, -2 to 2 (`0` = provider default) |
 | `--thinkingeffort` | `off` | `SOULSHACK_THINKINGEFFORT` | Reasoning effort: `off`, `dynamic`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a token budget |
 | `--stream` | `true` | `SOULSHACK_STREAM` | Enable streaming responses |
 | `-t, --apitimeout` | `5m` | `SOULSHACK_APITIMEOUT` | Timeout for each completion request |
@@ -254,6 +258,10 @@ model:
   model: "openai/gpt-5.1"
   maxtokens: 16384
   temperature: 0.7
+  topp: 0                # alias: top_p (0 = provider default, 0-1)
+  topk: 0                # alias: top_k (0 = provider default, >= 0)
+  minp: 0                # alias: min_p (0 = provider default, 0-1)
+  presencepenalty: 0     # alias: presence_penalty (0 = provider default, -2 to 2)
   thinkingeffort: "off"
   stream: true
 
@@ -318,7 +326,7 @@ Run with: `./soulshack --config config.yml`
 | `/admins` / `/admins list` | Yes | List configured admin hostmasks |
 | `/admins add <hostmask>` | Yes | Add an admin hostmask (case-insensitive) |
 | `/admins remove <hostmask>` | Yes | Remove an admin hostmask (refuses removing the last remaining admin) |
-| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `maxtokens`, `thinkingeffort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `urlwatcher`, `urlwatchersilent`, `opwatcher`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings) |
+| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `thinkingeffort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `urlwatcher`, `urlwatchersilent`, `opwatcher`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; sampling params accept `default` or `0` to clear) |
 | `/get <key>` | No | Get a config parameter (API keys are masked) |
 | `/stats` | No | Show conversation statistics (read-only snapshot) |
 | `/clear` | Yes | Clear the current conversation and cancel any active agents for it |
