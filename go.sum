@@ -1,3 +1,5 @@
+github.com/alexschlessinger/pollytool v0.0.0-20261130000055-876862360a7f h1:hoqVC5E9zH4KmoJ4A+1j1Kl3uU3lAp7Si/j18/vYsBk=
+github.com/alexschlessinger/pollytool v0.0.0-20261130000055-876862360a7f/go.mod h1:bcUzSAOOtY0bRLGZtxkOLSQe4bfrT1pq2QYlsyilkmE=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/danwakefield/fnmatch v0.0.0-20160403171240-cbb64ac3d964 h1:y5HC9v93H5EPKqaS1UYVg1uYah5Xf51mBfIoWehClUQ=
 github.com/danwakefield/fnmatch v0.0.0-20160403171240-cbb64ac3d964/go.mod h1:Xd9hchkHSWYkEqJwUGisez3G1QY8Ryz0sdWrLPMGjLk=
