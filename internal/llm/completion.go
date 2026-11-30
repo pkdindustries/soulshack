@@ -149,6 +149,72 @@ func filterAllowedTools(registry *tools.ToolRegistry, allowPatterns []string) []
 	return allowed
 }
 
+// withoutToolBlocks rewrites tool calls and tool results as plain text, for a request that
+// offers no tools. Some providers refuse tool_use/tool_result blocks when the request defines
+// no tools, and a zero-tool turn (relay, op, join, tool-less child) usually follows history
+// that has them. Only the request is rewritten; the stored transcript keeps the originals.
+func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
+	flattened := false
+	for _, msg := range msgs {
+		if len(msg.ToolCalls) > 0 || msg.Role == messages.MessageRoleTool {
+			flattened = true
+			break
+		}
+	}
+	if !flattened {
+		return msgs
+	}
+
+	out := make([]messages.ChatMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		switch {
+		case msg.Role == messages.MessageRoleTool:
+			name := msg.ToolName
+			if name == "" {
+				name = "tool"
+			}
+			flat := messages.ChatMessage{
+				Role:     messages.MessageRoleUser,
+				Content:  fmt.Sprintf("[%s result] %s", name, msg.GetContent()),
+				Metadata: msg.Metadata,
+			}
+			for _, part := range msg.Parts {
+				if part.Type != "text" {
+					flat.Parts = append(flat.Parts, part)
+				}
+			}
+			out = append(out, flat)
+		case len(msg.ToolCalls) > 0:
+			flat := msg
+			var calls []string
+			for _, tc := range msg.ToolCalls {
+				calls = append(calls, fmt.Sprintf("[called %s %s]", tc.Name, truncatePreview(tc.Arguments, 200)))
+			}
+			flat.ToolCalls = nil
+			if flat.StopReason == messages.StopReasonToolUse {
+				flat.StopReason = ""
+			}
+			note := strings.Join(calls, "\n")
+			if text := flat.GetContent(); strings.TrimSpace(text) != "" {
+				note = text + "\n" + note
+			}
+			flat.Content = note
+			flat.TextBlocks = nil
+			var parts []messages.ContentPart
+			for _, part := range msg.Parts {
+				if part.Type != "text" {
+					parts = append(parts, part)
+				}
+			}
+			flat.Parts = parts
+			out = append(out, flat)
+		default:
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
 // Drain replies with every chunk and reports whether the run succeeded with a nonempty reply.
 func Drain(stream core.CompletionStream, reply func(string)) bool {
 	answered := false
@@ -233,6 +299,9 @@ func completeWithOptions(turn *core.Turn, msg string, offeredTools []tools.Tool,
 	request := make([]messages.ChatMessage, 0, len(history)+2)
 	if prompt := strings.TrimSpace(cfg.Bot.Prompt); prompt != "" {
 		request = append(request, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
+	}
+	if opts.disableTools {
+		history = withoutToolBlocks(history)
 	}
 	request = append(request, history...)
 	request = append(request, cmsg)

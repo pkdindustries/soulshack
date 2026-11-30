@@ -259,7 +259,9 @@ func registerEventHandlers(
 			stop := context.AfterFunc(sysCtx, cancelHandler)
 			defer stop()
 
-			chatCtx, cancel := irc.NewChatContext(handlerCtx, sys, client, &ev, fatalErr)
+			// Background work (subagents, URL observations) derives from runCtx so it
+			// outlives this handler; only the event's own turn is bound to handlerCtx.
+			chatCtx, cancel := irc.NewEventChatContext(handlerCtx, runCtx, sys, client, &ev, fatalErr)
 			defer cancel()
 			behaviorRegistry.Process(chatCtx, &ev)
 		}) {

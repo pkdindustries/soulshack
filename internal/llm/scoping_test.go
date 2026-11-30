@@ -471,7 +471,7 @@ func TestRunSubagentRestrictToolsAndSnapshotIsolation(t *testing.T) {
 			Desc: "fetch url",
 			Run:  func(context.Context, tools.Args) (string, error) { return "page body", nil },
 		})
-		parent.Register(&tools.Func{Name: "list_agents", Desc: "list agents"})
+		parent.Register(&tools.Func{Name: "list_agents", Desc: "list agents", ParentOnly: true})
 		parent.Register(&tools.Func{Name: "view_image", Desc: "builtin viewer"})
 		parent.MarkBuiltin("view_image")
 

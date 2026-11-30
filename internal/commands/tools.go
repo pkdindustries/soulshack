@@ -26,9 +26,10 @@ var protectedBuiltinTools = map[string]bool{
 
 // ToolsCommand handles the /tools command for managing tools.
 type ToolsCommand struct {
-	// AllowedDirs optionally specifies filesystem directories from which /tools add
-	// may load new tool scripts or MCP configs. When empty, /tools add only allows
-	// registered native tools and already-configured or active tool specs.
+	// AllowedDirs optionally specifies filesystem directories, in addition to the
+	// configured --tooldir list, from which /tools add may load new tool scripts or MCP
+	// configs. When both are empty, /tools add only allows registered native tools and
+	// already-configured or active tool specs.
 	AllowedDirs []string
 }
 
@@ -134,7 +135,12 @@ func (c *ToolsCommand) addTool(turn core.ChatContextInterface, toolPath string) 
 	}
 
 	sys := turn.GetSystem()
-	if err := validateToolAddSpec(toolPath, sys.GetConfig(), sys.GetToolRegistry(), c.AllowedDirs); err != nil {
+	cfg := sys.GetConfig()
+	allowedDirs := slices.Clone(c.AllowedDirs)
+	if cfg != nil && cfg.Bot != nil {
+		allowedDirs = append(allowedDirs, cfg.Bot.ToolDirs...)
+	}
+	if err := validateToolAddSpec(toolPath, cfg, sys.GetToolRegistry(), allowedDirs); err != nil {
 		turn.Reply(fmt.Sprintf("Not allowed: %v", err))
 		return
 	}
@@ -221,7 +227,7 @@ func validateToolAddSpec(spec string, cfg *config.Configuration, registry *tools
 		}
 	}
 
-	return errors.New("tool must be a registered native tool, an already-configured tool, or inside an allowed tool directory")
+	return errors.New("tool must be a registered native tool, an already-configured tool, or inside a directory allowed with --tooldir")
 }
 
 func hasPathTraversalSegment(p string) bool {

@@ -148,6 +148,7 @@ func newSpawnTool(tracker *Tracker, presets ...config.AgentConfig) tools.Tool {
 		Name:        subagent.ToolName,
 		LongRunning: true,
 		Coordinator: true,
+		ParentOnly:  true,
 		Desc:        spawnToolDescription(presets),
 		Params: schema.Params{
 			"task":            schema.S("The complete brief for the agent. It starts with no other context unless memory is \"channel\"."),

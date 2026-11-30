@@ -138,7 +138,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 
 -   `Config` (`config.Store`): lock-free snapshots for readers; `UpdateConfig` atomically validates, syncs `Memory.SetBudget` / `Memory.SetTTL`, and rebuilds `PollyLLM` (stored in an `atomic.Pointer`) only when `APIConfig` fields change.
 -   `ToolRegistry`: `AddTool` and `RemoveTool` serialize tool I/O under `toolMu` (strict lock order `toolMu -> config.Store.mu`, never holding the config write lock across I/O) and track active mutations against `Close`.
--   `Memory` (`internal/memory`): conversations, artifacts, retention limits, budgets, and expiry sweeps.
+-   `Memory` (`internal/memory`): a thin layer over polly sessions: per-conversation turn queue, budget, and a usage cache.
 -   `Agents` (`internal/subagents`): background agent `Tracker`, instantiated whenever `--subagents` is enabled **or** `cfg.Agents` is non-empty so `/agents`, `/clear` (`CancelSession`), and `Close` drain both spawned and YAML-triggered agents (`spawn_agent` / `list_agents` tools are registered only when `--subagents` is enabled).
 -   `Go(fn)` / `Close(ctx)`: lifecycle-tracked goroutine spawner and graceful shutdown coordinator.
 
@@ -146,11 +146,10 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 
 -   One `pollytool` session per conversation key (channel or PM nick, case-folded per server `CASEMAPPING`), leased to one turn at a time.
 -   Stored in `--sessiondb` (SQLite, default TTL `0`) or in memory (default TTL `10m`).
--   **Bounded retention & queues**:
-    -   Per-conversation retention caps (defaults: `500` messages, `4 MiB` transcript bytes, `16 MiB` preserved artifacts on trim) prevent unbounded memory/SQLite growth independently of request-time `maxcontext`.
+-   **Queues & caches** (stored transcripts are not trimmed; request size is bounded by `maxcontext` compaction, storage by idle expiry and `/clear`):
     -   Per-key waiter queues are bounded (default `16`), returning `memory.ErrConversationBusy` under burst load.
     -   Idle metadata (`ContextUsage` and known keys) is stored in a bounded LRU cache (default `1024` entries); active turn slots exist in memory only while leased or waited on.
--   **Expiry**: A background cleanup loop (`1m` interval, serialized via `sweepMu`) sweeps idle sessions against the live TTL. Each candidate acquires its per-key slot and re-verifies `LastUsed` and live TTL before deletion, preventing TOCTOU data loss with concurrent turns. Named sessions use dynamic live-TTL expiry; scratch sessions carry a `1h` orphan TTL.
+-   **Expiry**: polly owns it. The store reads the conversations' TTL live from `Memory` (`StoreConfig.NamedSessionTTL`), so `--sessionduration` / `/set sessionduration` applies to every stored conversation at once: polly retires an idle one when it is next acquired, hides it from `/stats`, and deletes it in its background sweep (`1m` interval). Scratch sessions carry a `1h` orphan TTL.
 -   **Request-time budget (`internal/llm/budget.go`)**:
     -   Polly's floor (system prompt + tool schemas) is sent whole; `llm.MinContext` = floor + message floor + one page, enforced at startup, `/set`, and `/tools add`.
     -   Long incoming messages and large tool outputs spill to artifacts (`read_artifact`); over 90% of `maxcontext`, polly clears read tool results and then summarizes older exchanges (`read_transcript` reaches retained history).

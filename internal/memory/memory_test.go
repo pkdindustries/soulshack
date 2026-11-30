@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -152,7 +151,7 @@ func TestConversationsSurviveARestart(t *testing.T) {
 	})
 }
 
-// The current TTL must apply before SQLite expires by the stored one.
+// A lengthened TTL rescues a stored conversation nobody opened before its old deadline.
 func TestExtendedTTLAppliesBeforeOpeningConversation(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		for _, ttl := range []time.Duration{0, time.Hour} {
@@ -194,12 +193,14 @@ func TestExtendedTTLAppliesBeforeOpeningConversation(t *testing.T) {
 	}
 }
 
+// idlePastTTL stands in for waiting: polly keeps the clock, so the TTL shrinks under the conversations.
+func idlePastTTL(mem *memory.Memory) {
+	mem.SetTTL(time.Nanosecond)
+	time.Sleep(5 * time.Millisecond)
+}
+
 func TestIdleConversationIsForgotten(t *testing.T) {
-	now := time.Now()
-	mem := newMemory(t, memory.Config{
-		TTL: time.Minute,
-		Now: func() time.Time { return now },
-	})
+	mem := newMemory(t, memory.Config{TTL: time.Minute})
 
 	with(t, mem, "#chan", func(c *memory.Conversation) {
 		appendOrFail(t, c, user("old exchange"))
@@ -212,7 +213,7 @@ func TestIdleConversationIsForgotten(t *testing.T) {
 		}
 	})
 
-	now = now.Add(2 * time.Minute)
+	idlePastTTL(mem)
 	with(t, mem, "#chan", func(c *memory.Conversation) {
 		if got := c.Messages(); len(got) != 0 {
 			t.Fatalf("idle transcript survived: %+v", got)
@@ -237,11 +238,11 @@ func TestShortenedTTLAppliesToStoredConversations(t *testing.T) {
 }
 
 func TestTTLZeroNeverExpires(t *testing.T) {
-	now := time.Now()
-	mem := newMemory(t, memory.Config{TTL: 0, Now: func() time.Time { return now }})
+	mem := newMemory(t, memory.Config{TTL: time.Nanosecond})
 
 	with(t, mem, "#chan", func(c *memory.Conversation) { appendOrFail(t, c, user("keep me")) })
-	now = now.Add(1000 * time.Hour)
+	mem.SetTTL(0)
+	time.Sleep(5 * time.Millisecond)
 	with(t, mem, "#chan", func(c *memory.Conversation) {
 		if c.Len() != 1 {
 			t.Fatal("conversation expired with TTL disabled")
@@ -345,149 +346,6 @@ func TestCancelledContextDoesNotCreateATurn(t *testing.T) {
 	}
 }
 
-func TestRetentionTrimsByMaxMessagesPreservingTurnBoundaries(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "retention.db")
-	mem, err := memory.New(memory.Config{
-		Path:        dbPath,
-		MaxMessages: 6,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	with(t, mem, "#chan", func(c *memory.Conversation) {
-		for i := range 6 {
-			appendOrFail(t, c,
-				user(fmt.Sprintf("user-%d", i)),
-				assistant(fmt.Sprintf("assistant-%d", i)),
-			)
-		}
-		// Append a tool-using turn (4 messages) so total exceeds MaxMessages.
-		appendOrFail(t, c,
-			user("tool-question"),
-			messages.ChatMessage{
-				Role:      messages.MessageRoleAssistant,
-				ToolCalls: []messages.ChatMessageToolCall{{ID: "call-1", Name: "lookup", Arguments: `{}`}},
-			},
-			messages.ChatMessage{
-				Role:       messages.MessageRoleTool,
-				ToolCallID: "call-1",
-				ToolName:   "lookup",
-				Content:    "tool-output",
-			},
-			assistant("tool-answer"),
-		)
-
-		got := c.Messages()
-		if len(got) > 6 {
-			t.Fatalf("retained %d messages, want <= 6", len(got))
-		}
-		if got[0].Role != messages.MessageRoleUser {
-			t.Fatalf("trimmed history starts with role %q, want user boundary", got[0].Role)
-		}
-		if got[len(got)-1].Content != "tool-answer" {
-			t.Fatalf("newest message lost: got %q", got[len(got)-1].Content)
-		}
-		// Verify the tool-call turn remained intact.
-		foundTool := false
-		for _, m := range got {
-			if m.Role == messages.MessageRoleTool && m.ToolCallID == "call-1" {
-				foundTool = true
-			}
-		}
-		if !foundTool {
-			t.Fatalf("recent tool result lost during trim: %+v", got)
-		}
-	})
-	mem.Close()
-
-	// Verify trimmed history persisted cleanly across SQLite reopen.
-	reopened := newMemory(t, memory.Config{Path: dbPath, MaxMessages: 6})
-	with(t, reopened, "#chan", func(c *memory.Conversation) {
-		got := c.Messages()
-		if len(got) > 6 || len(got) == 0 {
-			t.Fatalf("reopened retained %d messages, want 1..6", len(got))
-		}
-		if got[0].Role != messages.MessageRoleUser {
-			t.Fatalf("reopened history starts with role %q, want user", got[0].Role)
-		}
-		if got[len(got)-1].Content != "tool-answer" {
-			t.Fatalf("reopened newest message = %q, want tool-answer", got[len(got)-1].Content)
-		}
-	})
-}
-
-func TestRetentionTrimsByMaxBytesAndGarbageCollectsDroppedArtifacts(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "artifacts.db")
-	mem, err := memory.New(memory.Config{
-		Path:        dbPath,
-		MaxMessages: 100,
-		MaxBytes:    220,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var oldRef, newRef artifacts.Ref
-	with(t, mem, "#chan", func(c *memory.Conversation) {
-		var err error
-		oldRef, err = c.Artifacts().Put(context.Background(), artifacts.Blob{
-			Kind: artifacts.KindText, MIMEType: "text/plain", Name: "old", Data: []byte("old artifact payload"),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		oldMsg := user("old-turn " + strings.Repeat("a", 120))
-		oldMsg.Parts = []messages.ContentPart{{Type: "artifact", Artifact: &oldRef}}
-		appendOrFail(t, c, oldMsg, assistant("old-reply"))
-
-		newRef, err = c.Artifacts().Put(context.Background(), artifacts.Blob{
-			Kind: artifacts.KindText, MIMEType: "text/plain", Name: "new", Data: []byte("new artifact payload"),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		newMsg := user("new-turn " + strings.Repeat("b", 120))
-		newMsg.Parts = []messages.ContentPart{{Type: "artifact", Artifact: &newRef}}
-		appendOrFail(t, c, newMsg, assistant("new-reply"))
-
-		got := c.Messages()
-		if len(got) != 2 || !strings.HasPrefix(got[0].Content, "new-turn") {
-			t.Fatalf("expected only new-turn retained, got %+v", got)
-		}
-
-		// Dropped message's artifact must be garbage-collected.
-		if rc, err := c.Artifacts().Open(context.Background(), oldRef.ID); err == nil {
-			rc.Close()
-			t.Fatal("dropped message's artifact was not garbage-collected")
-		}
-		// Kept message's artifact must survive with the exact same ID.
-		rc, err := c.Artifacts().Open(context.Background(), newRef.ID)
-		if err != nil {
-			t.Fatalf("kept message's artifact lost after trim: %v", err)
-		}
-		data, _ := io.ReadAll(rc)
-		rc.Close()
-		if string(data) != "new artifact payload" {
-			t.Fatalf("kept artifact content = %q, want %q", string(data), "new artifact payload")
-		}
-	})
-	mem.Close()
-
-	reopened := newMemory(t, memory.Config{Path: dbPath, MaxMessages: 100, MaxBytes: 220})
-	with(t, reopened, "#chan", func(c *memory.Conversation) {
-		rc, err := c.Artifacts().Open(context.Background(), newRef.ID)
-		if err != nil {
-			t.Fatalf("kept artifact missing after reopen: %v", err)
-		}
-		rc.Close()
-		if rc, err := c.Artifacts().Open(context.Background(), oldRef.ID); err == nil {
-			rc.Close()
-			t.Fatal("dropped artifact survived reopen")
-		}
-	})
-}
-
 func TestAppendAndClearOnClosedConversationReturnError(t *testing.T) {
 	mem := newMemory(t, memory.Config{})
 	var leaked *memory.Conversation
@@ -503,11 +361,7 @@ func TestAppendAndClearOnClosedConversationReturnError(t *testing.T) {
 }
 
 func TestInspectReadOnlyNonBlockingAndExpiryAware(t *testing.T) {
-	now := time.Now()
-	mem := newMemory(t, memory.Config{
-		TTL: time.Minute,
-		Now: func() time.Time { return now },
-	})
+	mem := newMemory(t, memory.Config{TTL: time.Minute})
 
 	// Nonexistent conversation: Exists == false and no session/key allocated.
 	snap, err := mem.Inspect(context.Background(), "#missing")
@@ -569,7 +423,7 @@ func TestInspectReadOnlyNonBlockingAndExpiryAware(t *testing.T) {
 	<-done
 
 	// Once idle past TTL, Inspect reports Exists=false without mutating anything.
-	now = now.Add(2 * time.Minute)
+	idlePastTTL(mem)
 	snap, err = mem.Inspect(context.Background(), "#chan")
 	if err != nil {
 		t.Fatal(err)

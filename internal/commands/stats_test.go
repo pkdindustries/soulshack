@@ -100,11 +100,9 @@ func TestStats_StatelessDoesNotAllocateOrBlockBehindActiveTurn(t *testing.T) {
 }
 
 func TestStats_ExpiredConversationDoesNotResurrectStaleUsage(t *testing.T) {
-	now := time.Now()
 	mem, err := memory.New(memory.Config{
 		Budget: 1000,
 		TTL:    10 * time.Minute,
-		Now:    func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -127,8 +125,9 @@ func TestStats_ExpiredConversationDoesNotResurrectStaleUsage(t *testing.T) {
 		t.Fatalf("pre-expiry /stats reply = %q", ctx.LastReply())
 	}
 
-	// Advance clock past TTL without running the background expiry sweep.
-	now = now.Add(11 * time.Minute)
+	// Leave it idle past the TTL without running the background expiry sweep.
+	mem.SetTTL(time.Nanosecond)
+	time.Sleep(5 * time.Millisecond)
 	expiredCtx := mocktest.NewMockContext().WithSystem(sys)
 	cmd.Execute(expiredCtx)
 	reply := expiredCtx.LastReply()

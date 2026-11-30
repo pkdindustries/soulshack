@@ -429,3 +429,48 @@ func TestChatContext_SafeEmptyEventAndFailClosedAdmin(t *testing.T) {
 		t.Fatal("PM IsPrivate() = false, want true")
 	}
 }
+
+// A handler's context ends when the handler returns; background work must hang off the bot's.
+func TestEventChatContextBackgroundOutlivesItsHandler(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	bot, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
+	handler, handlerDone := context.WithCancel(bot)
+
+	event := &girc.Event{Command: girc.PRIVMSG, Source: &girc.Source{Name: "alice"}, Params: []string{"#test", "testbot: go look that up"}}
+	chat, cancel := irc.NewEventChatContext(handler, bot, sys, mocktest.NewMockIRCClient(), event, nil)
+	defer cancel()
+
+	// Taken before the handler returns, as a URL observation does.
+	early, releaseEarly := chat.UnprivilegedBackground(time.Minute)
+	defer releaseEarly()
+
+	handlerDone()
+	if chat.Err() == nil {
+		t.Fatal("the event's context outlived its handler")
+	}
+	if err := early.Err(); err != nil {
+		t.Fatalf("background work ended when its handler returned: %v", err)
+	}
+	// Taken after the handler returned, as a child agent's delivery does.
+	late, releaseLate := chat.UnprivilegedBackground(time.Minute)
+	defer releaseLate()
+	if err := late.Err(); err != nil {
+		t.Fatalf("background work could not start after its handler returned: %v", err)
+	}
+
+	// The turn is over, but its error line and buffered text are still owed.
+	output := make(chan string, 4)
+	writer := chat.NewChunkWriter(output)
+	writer.Write("Error: request timed out")
+	writer.Flush()
+	close(output)
+	if got := <-output; got != "Error: request timed out" {
+		t.Fatalf("output written after the turn ended was dropped: %q", got)
+	}
+
+	shutdown()
+	if early.Err() == nil || late.Err() == nil {
+		t.Fatal("background work outlived the bot")
+	}
+}

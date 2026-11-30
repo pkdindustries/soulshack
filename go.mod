@@ -12,7 +12,7 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 )
 
-//replace github.com/alexschlessinger/pollytool => ../polly
+replace github.com/alexschlessinger/pollytool => ../polly-live-ttl
 
 require (
 	github.com/danwakefield/fnmatch v0.0.0-20160403171240-cbb64ac3d964 // indirect

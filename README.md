@@ -9,7 +9,7 @@
 -   **Multi-Provider Support**: Works with OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, Hugging Face, and Ollama.
 -   **Unified Tool System**: Supports shell scripts, MCP servers, built-in filesystem/shell tools, and native IRC tools.
 -   **Hardened by Default**: Platform sandboxing enabled by default, fail-closed admin controls, startup environment secret scrubbing, and full TLS + SASL support.
--   **Conversation Management**: Per-channel and per-PM memory with configurable context budgets, bounded retention, idle expiry, and optional SQLite persistence.
+-   **Conversation Management**: Per-channel and per-PM memory with configurable context budgets, idle expiry, and optional SQLite persistence.
 -   **Streaming & Resilience**: Real-time IRC-chunked responses, panic recovery, graceful shutdown draining, and exponential-backoff reconnection.
 -   **Passive Mode & Subagents**: Optional URL watching, op watching, and background child agents.
 -   **Runtime Configuration**: Manage settings, admins, and tools live via IRC commands.
@@ -189,6 +189,7 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--sandbox` | `true` | `SOULSHACK_SANDBOX` | Sandbox shell, `bash`, and MCP tools (macOS `sandbox-exec`, Linux `bwrap`) |
 | `--showthinkingaction` | `true` | `SOULSHACK_SHOWTHINKINGACTION` | Send IRC action when reasoning takes over 30s |
 | `--showtoolactions` | `true` | `SOULSHACK_SHOWTOOLACTIONS` | Send `[calling toolname]` IRC actions while running tools |
+| `--tooldir` | none | `SOULSHACK_TOOLDIR` | Directories `/tools add` may load new tool scripts or MCP configs from (YAML: `tooldir`) |
 | `--urlwatcher` | `false` | `SOULSHACK_URLWATCHER` | Enable passive URL watching in channels |
 | `--urlwatchersilent` | `false` | `SOULSHACK_URLWATCHERSILENT` | Run URL watcher on a scratch conversation without posting a reply |
 | `--opwatcher` | `false` | `SOULSHACK_OPWATCHER` | Respond when the bot is opped or deopped |
@@ -296,7 +297,8 @@ Run with: `./soulshack --config config.yml`
 
 -   One conversation per channel, or per nick in private messages (case-folded per server `CASEMAPPING`); forgotten after `--sessionduration` idle.
 -   In memory (`10m` default expiry), or persisted in `--sessiondb` to survive restarts (`0` / no expiry unless `--sessionduration` is explicitly set). Rejoining a persisted conversation skips the join greeting.
--   Stored transcripts are bounded by default retention limits (500 messages / 4 MiB transcript / 16 MiB artifacts per conversation) so long-lived sessions and SQLite databases do not grow without bound.
+-   Stored transcripts are not trimmed: a conversation grows until it is idle past `--sessionduration` or cleared with `/clear`. With `--sessiondb` and no expiry, set a `--sessionduration` if database size matters.
+-   A changed `sessionduration` (at restart or via `/set`) applies to every stored conversation at once.
 -   Request-time compaction is controlled independently by `--maxcontext`: over 90% of `--maxcontext`, polly clears read tool results, then summarizes older exchanges. The model can reread retained transcript history with `read_transcript`.
 -   Large tool output and long incoming messages are stored as artifacts (`read_artifact`); the model sees head, tail, and a receipt.
 -   `--maxcontext` below the minimum (about 2,100 tokens plus tool schemas) is refused at startup, `/set`, and `/tools add`.
@@ -311,7 +313,7 @@ Run with: `./soulshack --config config.yml`
 | `/help` | No | Show available commands |
 | `/version` | No | Show bot version |
 | `/tools` / `/tools list [namespace]` | No | List loaded tools (or tools in a specific namespace) |
-| `/tools add <spec>` / `/tools load <spec>` | Yes | Add a tool at runtime (checks context budget before loading) |
+| `/tools add <spec>` / `/tools load <spec>` | Yes | Add a tool at runtime (checks context budget before loading). Accepts native tool names, specs already configured with `--tool`, and paths inside a `--tooldir` directory |
 | `/tools remove <pattern>` / `/tools rm <pattern>` | Yes | Remove a tool by name, namespace, or glob pattern |
 | `/admins` / `/admins list` | Yes | List configured admin hostmasks |
 | `/admins add <hostmask>` | Yes | Add an admin hostmask (case-insensitive) |

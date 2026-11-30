@@ -2,9 +2,11 @@ package behaviors
 
 import (
 	"testing"
+	"time"
 
 	"github.com/lrstanley/girc"
 
+	"pkdindustries/soulshack/internal/config"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -121,5 +123,66 @@ func TestChannelErrorBehavior_RecoverableErrorsAreNonFatal(t *testing.T) {
 	b.Execute(ctxBadKey, &girc.Event{Command: girc.ERR_BADCHANNELKEY, Params: []string{"soulshack", "#primary"}})
 	if len(ctxBadKey.fatalErrs) != 1 {
 		t.Fatalf("primary channel bad key should trigger FatalError, got %v", ctxBadKey.fatalErrs)
+	}
+}
+
+func TestNickErrorBehavior_WelcomeResetsRetryBudget(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Server.Nick = "soulshack"
+	ctx := &lifecycleRecordingContext{MockChatContext: mocktest.NewMockContext().WithConfig(cfg)}
+
+	b := &NickErrorBehavior{MaxRetries: 1}
+	// One collision per connection, each resolved by the fallback, must never add up to fatal.
+	for range 5 {
+		b.Execute(ctx, &girc.Event{Command: girc.ERR_NICKNAMEINUSE, Params: []string{"*", "soulshack"}})
+		b.Execute(ctx, &girc.Event{Command: girc.RPL_WELCOME, Params: []string{"soulshack_", "Welcome"}})
+	}
+	if len(ctx.fatalErrs) != 0 {
+		t.Fatalf("collisions across reconnects accumulated into FatalError: %v", ctx.fatalErrs)
+	}
+	if len(ctx.nicks) != 5 {
+		t.Fatalf("expected a fallback nick per collision, got %v", ctx.nicks)
+	}
+}
+
+type rejoinRecordingContext struct {
+	*mocktest.MockChatContext
+	joined chan string
+}
+
+func (c *rejoinRecordingContext) Join(channel string) bool {
+	c.joined <- channel
+	return true
+}
+
+func TestChannelErrorBehavior_RetriesPrimaryChannelJoin(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Server.Channel = "#primary"
+		c.Server.ChannelKey = ""
+	})
+	b := &ChannelErrorBehavior{RetryDelay: func(int) time.Duration { return time.Millisecond }}
+
+	ctx := &rejoinRecordingContext{
+		MockChatContext: mocktest.NewMockContext().WithSystem(sys).WithConfig(sys.GetConfig()),
+		joined:          make(chan string, 4),
+	}
+	b.Execute(ctx, &girc.Event{Command: girc.ERR_CHANNELISFULL, Params: []string{"soulshack", "#primary"}})
+	select {
+	case channel := <-ctx.joined:
+		if channel != "#primary" {
+			t.Fatalf("rejoined %q, want #primary", channel)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a full primary channel was never retried")
+	}
+
+	// Other channels and unrecoverable codes are not retried.
+	b.Execute(ctx, &girc.Event{Command: girc.ERR_CHANNELISFULL, Params: []string{"soulshack", "#other"}})
+	b.Execute(ctx, &girc.Event{Command: girc.ERR_NOSUCHCHANNEL, Params: []string{"soulshack", "#primary"}})
+	select {
+	case channel := <-ctx.joined:
+		t.Fatalf("unexpected rejoin of %q", channel)
+	case <-time.After(50 * time.Millisecond):
 	}
 }

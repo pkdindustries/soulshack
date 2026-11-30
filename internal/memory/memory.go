@@ -1,10 +1,10 @@
-// Package memory stores conversations as pollytool sessions: transcripts, artifacts and idle expiry.
+// Package memory runs IRC conversations on pollytool sessions.
 //
-// Transcripts are bounded by configurable retention limits (default 500 messages / 4 MiB per
-// conversation) so long-lived sessions and SQLite databases do not grow without bound, while
-// request-time token budgets (Budget / maxcontext) remain independent of stored retention.
-// Active turn slots are kept in memory only while a turn or waiter is live; idle metadata
-// (last ContextUsage and known keys) is kept in a bounded LRU cache.
+// Polly's session store owns the transcripts, artifacts, leases and idle expiry. This package
+// adds what an IRC bot needs on top: one turn at a time per conversation with a bounded queue,
+// a TTL polly reads live so /set sessionduration reaches every stored conversation, and a small cache of each conversation's last
+// request accounting. Stored transcripts are not trimmed; request size is bounded by polly's
+// compaction to the budget, not by what is stored.
 package memory
 
 import (
@@ -13,7 +13,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"sort"
 	"strings"
@@ -26,7 +25,7 @@ import (
 	"github.com/alexschlessinger/pollytool/sessions"
 )
 
-// cleanupInterval bounds how long abandoned sessions linger; turns also expire on open.
+// cleanupInterval is how often polly sweeps sessions idle past the TTL; turns also expire on open.
 const cleanupInterval = time.Minute
 
 // scratchTTL reaps scratch sessions orphaned mid-turn; leased ones never expire.
@@ -36,12 +35,6 @@ const scratchTTL = time.Hour
 const scratchPrefix = "%scratch-"
 
 const (
-	// defaultMaxMessages caps retained messages per conversation.
-	defaultMaxMessages = 500
-	// defaultMaxBytes caps approximate retained transcript bytes per conversation.
-	defaultMaxBytes = 4 << 20 // 4 MiB
-	// defaultMaxArtifactBytes caps total artifact bytes preserved across a retention trim.
-	defaultMaxArtifactBytes = 16 << 20 // 16 MiB
 	// defaultMaxWaiters caps callers queued behind an active turn on a single key.
 	defaultMaxWaiters = 16
 	// defaultMaxCachedKeys caps in-memory metadata entries retained for idle conversations.
@@ -83,14 +76,6 @@ type Config struct {
 	TTL time.Duration
 	// Path is the SQLite database; empty keeps conversations in memory.
 	Path string
-	// Now overrides the expiry clock, for tests.
-	Now func() time.Time
-	// MaxMessages caps retained messages per conversation (0 = default 500, <0 = unlimited).
-	MaxMessages int
-	// MaxBytes caps approximate retained transcript bytes per conversation (0 = default 4 MiB, <0 = unlimited).
-	MaxBytes int
-	// MaxArtifactBytes caps total artifact bytes preserved when trimming (0 = default 16 MiB, <0 = unlimited).
-	MaxArtifactBytes int
 	// MaxWaiters caps concurrent callers queued behind an active turn per key (0 = default 16, <0 = unlimited).
 	MaxWaiters int
 	// MaxCachedKeys caps in-memory idle metadata entries (0 = default 1024, <0 = unlimited).
@@ -108,11 +93,8 @@ type recentEntry struct {
 type Memory struct {
 	store *sessions.SQLiteStore
 
-	maxMessages      int
-	maxBytes         int
-	maxArtifactBytes int
-	maxWaiters       int
-	maxCachedKeys    int
+	maxWaiters    int
+	maxCachedKeys int
 
 	// mu guards active turn slots (convs, keyed by storedName) and the bounded
 	// idle metadata LRU (recent / recentList). Never held across I/O.
@@ -121,18 +103,10 @@ type Memory struct {
 	recent     map[string]*list.Element
 	recentList *list.List
 
-	now func() time.Time
-
 	budget atomic.Int64
 	ttlNS  atomic.Int64
-	ttlGen atomic.Uint64
 
-	// sweepMu serializes expiry sweeps without blocking open() or SetTTL().
-	sweepMu            sync.Mutex
-	beforeExpireDelete func(storedName string) // test hook invoked between ListSummaries and expireOne
-	cancel             context.CancelFunc
-	done               chan struct{}
-	closeOnce          sync.Once
+	closeOnce sync.Once
 }
 
 func resolveLimit(configured, fallback int) int {
@@ -147,11 +121,17 @@ func resolveLimit(configured, fallback int) int {
 
 // New opens the session store.
 func New(cfg Config) (*Memory, error) {
-	now := cfg.Now
-	if now == nil {
-		now = time.Now
+	m := &Memory{
+		maxWaiters:    resolveLimit(cfg.MaxWaiters, defaultMaxWaiters),
+		maxCachedKeys: resolveLimit(cfg.MaxCachedKeys, defaultMaxCachedKeys),
+		convs:         make(map[string]*Conversation),
+		recent:        make(map[string]*list.Element),
+		recentList:    list.New(),
 	}
-	storeCfg := sessions.StoreConfig{Mode: sessions.ModeMemory, CleanupInterval: cleanupInterval, AutoSessionTTL: scratchTTL}
+	m.SetBudget(cfg.Budget)
+	m.SetTTL(cfg.TTL)
+	// Polly reads the conversations' TTL from m each time it checks expiry.
+	storeCfg := sessions.StoreConfig{Mode: sessions.ModeMemory, CleanupInterval: cleanupInterval, AutoSessionTTL: scratchTTL, NamedSessionTTL: m.TTL}
 	if cfg.Path != "" {
 		storeCfg.Mode, storeCfg.Path = sessions.ModeDisk, cfg.Path
 	}
@@ -159,34 +139,13 @@ func New(cfg Config) (*Memory, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open conversation store: %w", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m := &Memory{
-		store:            store,
-		maxMessages:      resolveLimit(cfg.MaxMessages, defaultMaxMessages),
-		maxBytes:         resolveLimit(cfg.MaxBytes, defaultMaxBytes),
-		maxArtifactBytes: resolveLimit(cfg.MaxArtifactBytes, defaultMaxArtifactBytes),
-		maxWaiters:       resolveLimit(cfg.MaxWaiters, defaultMaxWaiters),
-		maxCachedKeys:    resolveLimit(cfg.MaxCachedKeys, defaultMaxCachedKeys),
-		convs:            make(map[string]*Conversation),
-		recent:           make(map[string]*list.Element),
-		recentList:       list.New(),
-		now:              now,
-		cancel:           cancel,
-		done:             make(chan struct{}),
-	}
-	m.SetBudget(cfg.Budget)
-	m.SetTTL(cfg.TTL)
-	go m.cleanupLoop(ctx)
+	m.store = store
 	return m, nil
 }
 
-// Close stops background cleanup and closes the session store. Safe to call concurrently.
+// Close closes the session store. Safe to call concurrently.
 func (m *Memory) Close() {
-	m.closeOnce.Do(func() {
-		m.cancel()
-		<-m.done
-		_ = m.store.Close()
-	})
+	m.closeOnce.Do(func() { _ = m.store.Close() })
 }
 
 // Budget returns the per-request token budget.
@@ -199,10 +158,7 @@ func (m *Memory) SetBudget(tokens int) { m.budget.Store(int64(tokens)) }
 func (m *Memory) TTL() time.Duration { return time.Duration(m.ttlNS.Load()) }
 
 // SetTTL changes the idle expiry for all conversations, stored ones included.
-func (m *Memory) SetTTL(d time.Duration) {
-	m.ttlNS.Store(int64(d))
-	m.ttlGen.Add(1)
-}
+func (m *Memory) SetTTL(d time.Duration) { m.ttlNS.Store(int64(d)) }
 
 // Keys returns the keys this process has opened conversations for (active or cached).
 func (m *Memory) Keys() []string {
@@ -252,7 +208,7 @@ func (m *Memory) PeekContextUsage(key string) (ContextUsage, bool) {
 
 // Inspect reads an existing conversation's transcript and usage metadata without
 // creating a session, updating LastUsed, or blocking behind an active turn lease.
-// If the conversation does not exist or is idle past the current TTL, Exists is false.
+// If the conversation does not exist or is idle past the TTL, Exists is false.
 func (m *Memory) Inspect(ctx context.Context, key string) (Snapshot, error) {
 	storedName := sessionName(key)
 	view, err := m.store.ReadView(ctx, sessions.ViewTarget{Name: storedName}, "")
@@ -261,11 +217,6 @@ func (m *Memory) Inspect(ctx context.Context, key string) (Snapshot, error) {
 	}
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("inspect conversation %s: %w", key, err)
-	}
-
-	ttl := m.TTL()
-	if !view.InUse && view.Metadata != nil && ttl > 0 && m.now().Sub(view.Metadata.LastUsed) > ttl {
-		return Snapshot{}, nil
 	}
 
 	var usage ContextUsage
@@ -356,30 +307,6 @@ func (m *Memory) acquireConversation(key string) (*Conversation, error) {
 	return conversation, nil
 }
 
-// tryLockForExpire acquires an exclusive per-key turn slot for storedName if it is
-// currently idle in this process. It never blocks active keys or other conversations.
-func (m *Memory) tryLockForExpire(storedName string) (func(), bool) {
-	m.mu.Lock()
-	if _, exists := m.convs[storedName]; exists {
-		m.mu.Unlock()
-		return nil, false
-	}
-	slot := &Conversation{
-		owner:      m,
-		storedName: storedName,
-		turn:       make(chan struct{}, 1),
-		refs:       1,
-	}
-	slot.turn <- struct{}{}
-	m.convs[storedName] = slot
-	m.mu.Unlock()
-
-	return func() {
-		slot.leave()
-		m.releaseConversation(slot)
-	}, true
-}
-
 func (m *Memory) releaseConversation(conversation *Conversation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -400,74 +327,28 @@ func (m *Memory) loadCachedUsage(storedName string) (ContextUsage, bool) {
 	return entry.usage, entry.hasUsage
 }
 
-func (m *Memory) recordRecent(conv *Conversation, usage ContextUsage, hasUsage bool) {
+// remember records key's latest accounting in the bounded idle cache.
+func (m *Memory) remember(conv *Conversation, usage ContextUsage, hasUsage bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	conv.opened = true
-	storedName := conv.storedName
-	if elem, ok := m.recent[storedName]; ok {
+	if elem, ok := m.recent[conv.storedName]; ok {
 		entry := elem.Value.(*recentEntry)
-		entry.key = conv.key
-		entry.usage = usage
-		entry.hasUsage = hasUsage
+		entry.key, entry.usage, entry.hasUsage = conv.key, usage, hasUsage
 		m.recentList.MoveToFront(elem)
 		return
 	}
-	entry := &recentEntry{
-		storedName: storedName,
+	m.recent[conv.storedName] = m.recentList.PushFront(&recentEntry{
+		storedName: conv.storedName,
 		key:        conv.key,
 		usage:      usage,
 		hasUsage:   hasUsage,
-	}
-	elem := m.recentList.PushFront(entry)
-	m.recent[storedName] = elem
+	})
 	if m.maxCachedKeys > 0 && m.recentList.Len() > m.maxCachedKeys {
 		oldest := m.recentList.Back()
-		if oldest != nil {
-			m.recentList.Remove(oldest)
-			delete(m.recent, oldest.Value.(*recentEntry).storedName)
-		}
+		m.recentList.Remove(oldest)
+		delete(m.recent, oldest.Value.(*recentEntry).storedName)
 	}
-}
-
-func (m *Memory) updateRecentUsage(storedName, key string, usage ContextUsage, hasUsage bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if elem, ok := m.recent[storedName]; ok {
-		entry := elem.Value.(*recentEntry)
-		entry.usage = usage
-		entry.hasUsage = hasUsage
-		m.recentList.MoveToFront(elem)
-		return
-	}
-	entry := &recentEntry{
-		storedName: storedName,
-		key:        key,
-		usage:      usage,
-		hasUsage:   hasUsage,
-	}
-	elem := m.recentList.PushFront(entry)
-	m.recent[storedName] = elem
-	if m.maxCachedKeys > 0 && m.recentList.Len() > m.maxCachedKeys {
-		oldest := m.recentList.Back()
-		if oldest != nil {
-			m.recentList.Remove(oldest)
-			delete(m.recent, oldest.Value.(*recentEntry).storedName)
-		}
-	}
-}
-
-// pruneIdle removes storedName from the idle metadata cache in O(1).
-// Callers must hold the per-key expire slot for storedName.
-func (m *Memory) pruneIdle(storedName string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	elem, ok := m.recent[storedName]
-	if !ok {
-		return
-	}
-	m.recentList.Remove(elem)
-	delete(m.recent, storedName)
 }
 
 // sessionName percent-escapes nick characters like '|' and '\', and '%' to stay one-to-one.
@@ -494,31 +375,29 @@ type Conversation struct {
 	refs       int  // guarded by owner.mu
 	opened     bool // guarded by owner.mu
 
-	mu           sync.Mutex
-	session      sessions.Session
-	history      []messages.ChatMessage
-	historyBytes int
-	usage        ContextUsage
-	hasUsage     bool
+	mu       sync.Mutex
+	session  sessions.Session
+	history  []messages.ChatMessage // the open session's transcript, read once per turn
+	usage    ContextUsage
+	hasUsage bool
 }
 
-// open leases the session, expires it if idle, and loads the transcript.
+// open leases the session and loads the transcript; polly has already retired one idle past the TTL.
 func (c *Conversation) open(ctx context.Context, key string) error {
 	m := c.owner
 	session, err := m.store.Acquire(ctx, c.storedName, sessions.AcquireOptions{})
 	if err != nil {
 		return fmt.Errorf("open conversation %s: %w", key, err)
 	}
-	history, err := prepare(ctx, session, m.TTL(), m.now())
+	history, err := session.GetHistory(ctx)
 	if err != nil {
 		return errors.Join(fmt.Errorf("open conversation %s: %w", key, err), session.Close())
 	}
 
 	cachedUsage, cachedHasUsage := m.loadCachedUsage(c.storedName)
-	bytes := totalMessageBytes(history)
 
 	c.mu.Lock()
-	c.session, c.history, c.historyBytes = session, history, bytes
+	c.session, c.history = session, history
 	if len(history) == 0 {
 		c.usage, c.hasUsage = ContextUsage{}, false
 	} else {
@@ -530,7 +409,7 @@ func (c *Conversation) open(ctx context.Context, key string) error {
 	usage, hasUsage := c.usage, c.hasUsage
 	c.mu.Unlock()
 
-	m.recordRecent(c, usage, hasUsage)
+	m.remember(c, usage, hasUsage)
 	return nil
 }
 
@@ -543,28 +422,13 @@ func hasCompactionSummary(msgs []messages.ChatMessage) bool {
 	return false
 }
 
-// prepare applies the current TTL. Named sessions keep a zero storage TTL
-// so the store never expires them by a stale one.
-func prepare(ctx context.Context, session sessions.Session, ttl time.Duration, now time.Time) ([]messages.ChatMessage, error) {
-	metadata, err := session.GetMetadata(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if ttl > 0 && now.Sub(metadata.LastUsed) > ttl {
-		if err := session.Clear(ctx); err != nil {
-			return nil, err
-		}
-	}
-	return session.GetHistory(ctx)
-}
-
 func (c *Conversation) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.session != nil {
 		_ = c.session.Close()
 	}
-	c.session, c.history, c.historyBytes = nil, nil, 0
+	c.session, c.history = nil, nil
 }
 
 // Messages returns a copy of the transcript.
@@ -581,8 +445,7 @@ func (c *Conversation) Len() int {
 	return len(c.history)
 }
 
-// Append adds messages to the transcript, trimming oldest turns and unreferenced
-// artifacts when the conversation exceeds configured retention bounds.
+// Append adds messages to the transcript.
 func (c *Conversation) Append(msgs []messages.ChatMessage) error {
 	if len(msgs) == 0 {
 		return nil
@@ -592,29 +455,10 @@ func (c *Conversation) Append(msgs []messages.ChatMessage) error {
 	if c.session == nil {
 		return ErrConversationClosed
 	}
-
-	sctx := c.session.Context()
-	addedBytes := totalMessageBytes(msgs)
-	if c.owner != nil && ((c.owner.maxMessages > 0 && len(c.history)+len(msgs) > c.owner.maxMessages) ||
-		(c.owner.maxBytes > 0 && c.historyBytes+addedBytes > c.owner.maxBytes)) {
-		combined := make([]messages.ChatMessage, len(c.history)+len(msgs))
-		copy(combined, c.history)
-		copy(combined[len(c.history):], msgs)
-		if kept, trimmed := trimHistory(combined, c.owner.maxMessages, c.owner.maxBytes); trimmed {
-			if err := rewriteSession(sctx, c.session, kept, c.owner.maxArtifactBytes); err != nil {
-				return err
-			}
-			c.history = kept
-			c.historyBytes = totalMessageBytes(kept)
-			return nil
-		}
-	}
-
-	if err := c.session.AddMessages(sctx, msgs); err != nil {
+	if err := c.session.AddMessages(c.session.Context(), msgs); err != nil {
 		return err
 	}
 	c.history = append(c.history, msgs...)
-	c.historyBytes += addedBytes
 	return nil
 }
 
@@ -630,12 +474,11 @@ func (c *Conversation) Clear() error {
 		return err
 	}
 	c.history = nil
-	c.historyBytes = 0
 	c.usage, c.hasUsage = ContextUsage{}, false
 	c.mu.Unlock()
 
 	if c.owner != nil {
-		c.owner.updateRecentUsage(c.storedName, c.key, ContextUsage{}, false)
+		c.owner.remember(c, ContextUsage{}, false)
 	}
 	return nil
 }
@@ -671,7 +514,7 @@ func (c *Conversation) SetUsage(usage ContextUsage) {
 	c.mu.Unlock()
 
 	if c.owner != nil {
-		c.owner.updateRecentUsage(c.storedName, c.key, usage, true)
+		c.owner.remember(c, usage, true)
 	}
 }
 
@@ -692,168 +535,4 @@ func (c *Conversation) leave() {
 	case <-c.turn:
 	default:
 	}
-}
-
-// rewriteSession clears the session (collecting dropped messages and unreferenced
-// artifacts and vacuuming SQLite), then restores preserved artifacts and kept messages.
-func rewriteSession(ctx context.Context, session sessions.Session, kept []messages.ChatMessage, maxArtifactBytes int) error {
-	store := session.ArtifactStore()
-	preserved := preserveArtifacts(ctx, store, kept, maxArtifactBytes)
-	if err := session.Clear(ctx); err != nil {
-		return err
-	}
-	for _, blob := range preserved {
-		if _, err := store.Put(ctx, blob); err != nil {
-			return err
-		}
-	}
-	return session.AddMessages(ctx, kept)
-}
-
-func preserveArtifacts(ctx context.Context, store artifacts.Store, kept []messages.ChatMessage, maxBytes int) []artifacts.Blob {
-	if store == nil {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var blobs []artifacts.Blob
-	var total int64
-	// Walk newest-to-oldest so recent messages' artifacts take priority under maxBytes.
-	for i := len(kept) - 1; i >= 0; i-- {
-		for _, part := range kept[i].Parts {
-			ref := part.Artifact
-			if ref == nil || ref.ID == "" || seen[ref.ID] {
-				continue
-			}
-			seen[ref.ID] = true
-			if maxBytes > 0 && ref.Bytes > 0 && total+ref.Bytes > int64(maxBytes) {
-				continue
-			}
-			rc, err := store.Open(ctx, ref.ID)
-			if err != nil {
-				continue
-			}
-			var data []byte
-			if maxBytes > 0 {
-				limit := int64(maxBytes) - total
-				if limit <= 0 {
-					_ = rc.Close()
-					continue
-				}
-				data, err = io.ReadAll(io.LimitReader(rc, limit+1))
-				_ = rc.Close()
-				if err != nil || int64(len(data)) > limit {
-					continue
-				}
-			} else {
-				data, err = io.ReadAll(rc)
-				_ = rc.Close()
-				if err != nil {
-					continue
-				}
-			}
-			total += int64(len(data))
-			blobs = append(blobs, artifacts.Blob{
-				Kind:       ref.Kind,
-				MIMEType:   ref.MIMEType,
-				Name:       ref.Name,
-				ImageToken: ref.ImageToken,
-				Reference:  ref.Reference,
-				Data:       data,
-			})
-		}
-	}
-	return blobs
-}
-
-// trimHistory returns a suffix of msgs bounded by maxMessages and maxBytes
-// while aligning to a clean turn boundary (user message or compaction summary)
-// whenever possible so assistant tool calls and tool results remain paired.
-func trimHistory(msgs []messages.ChatMessage, maxMessages, maxBytes int) ([]messages.ChatMessage, bool) {
-	n := len(msgs)
-	if n == 0 || (maxMessages <= 0 && maxBytes <= 0) {
-		return msgs, false
-	}
-
-	start := 0
-	if maxMessages > 0 && n > maxMessages {
-		start = n - maxMessages
-	}
-	if maxBytes > 0 {
-		total := 0
-		byteStart := n
-		for i := n - 1; i >= start; i-- {
-			sz := messageBytes(msgs[i])
-			if total+sz > maxBytes && byteStart < n {
-				break
-			}
-			total += sz
-			byteStart = i
-		}
-		if byteStart > start {
-			start = byteStart
-		}
-	}
-	if start == 0 {
-		return msgs, false
-	}
-
-	cut := -1
-	for i := start; i < n; i++ {
-		if isTurnBoundary(msgs[i]) {
-			cut = i
-			break
-		}
-	}
-	if cut == -1 {
-		if msgs[start].Role == messages.MessageRoleTool || msgs[start].Role == messages.MessageRoleInternal {
-			for i := start - 1; i >= 0; i-- {
-				if isTurnBoundary(msgs[i]) {
-					cut = i
-					break
-				}
-			}
-		}
-		if cut == -1 {
-			cut = start
-		}
-	}
-	if cut == 0 {
-		return msgs, false
-	}
-	return slices.Clone(msgs[cut:]), true
-}
-
-func isTurnBoundary(msg messages.ChatMessage) bool {
-	if msg.Role == messages.MessageRoleUser {
-		return true
-	}
-	if comp, ok := msg.Compaction(); ok && comp.Summary != "" {
-		return true
-	}
-	return false
-}
-
-func totalMessageBytes(msgs []messages.ChatMessage) int {
-	total := 0
-	for _, msg := range msgs {
-		total += messageBytes(msg)
-	}
-	return total
-}
-
-func messageBytes(msg messages.ChatMessage) int {
-	size := len(msg.Role) + len(msg.Content) + len(msg.Reasoning) + len(msg.ToolCallID) + len(msg.ToolName)
-	for _, b := range msg.TextBlocks {
-		size += len(b.Text)
-	}
-	for _, p := range msg.Parts {
-		size += len(p.Text) + len(p.ImageURL) + len(p.ImageData) + len(p.Reference)
-	}
-	for _, tc := range msg.ToolCalls {
-		size += len(tc.ID) + len(tc.Name) + len(tc.Arguments)
-	}
-	if size < 1 {
-		size = 1
-	}
-	return size
 }

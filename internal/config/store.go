@@ -60,6 +60,7 @@ func (c *Configuration) Clone() *Configuration {
 		section := *c.Bot
 		section.Admins = slices.Clone(c.Bot.Admins)
 		section.Tools = slices.Clone(c.Bot.Tools)
+		section.ToolDirs = slices.Clone(c.Bot.ToolDirs)
 		clone.Bot = &section
 	}
 	if c.Model != nil {

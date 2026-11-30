@@ -31,15 +31,17 @@ type ServerConfig struct {
 }
 
 type BotConfig struct {
-	Admins             []string
-	Verbose            bool
-	LogLevel           string // debug, info, warn, error
-	LogFormat          string // text, json
-	Addressed          bool
-	Prompt             string
-	Greeting           string
-	OpWatcher          bool
-	Tools              []string
+	Admins    []string
+	Verbose   bool
+	LogLevel  string // debug, info, warn, error
+	LogFormat string // text, json
+	Addressed bool
+	Prompt    string
+	Greeting  string
+	OpWatcher bool
+	Tools     []string
+	// ToolDirs are directories /tools add may load new scripts or MCP configs from.
+	ToolDirs           []string
 	ShowThinkingAction bool
 	ShowToolActions    bool
 	URLWatcher         bool
@@ -159,6 +161,7 @@ func GetFlags() []cli.Flag {
 		&cli.StringFlag{Name: "thinkingeffort", Value: "off", Usage: "thinking effort: off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget", Sources: envSrc("SOULSHACK_THINKINGEFFORT")},
 		&cli.BoolFlag{Name: "stream", Value: true, Usage: "enable streaming responses", Sources: envSrc("SOULSHACK_STREAM")},
 		&cli.StringSliceFlag{Name: "tool", Usage: "tools to load (shell scripts, MCP server JSON files, or native tools like irc__op)", Sources: envSrc("SOULSHACK_TOOL")},
+		&cli.StringSliceFlag{Name: "tooldir", Usage: "directories /tools add may load new tool scripts or MCP configs from (default: none; only native and already-configured tools can be added)", Sources: envSrc("SOULSHACK_TOOLDIR")},
 		&cli.BoolFlag{Name: "showthinkingaction", Value: true, Usage: "show '[thinking]' IRC action when bot is reasoning", Sources: envSrc("SOULSHACK_SHOWTHINKINGACTION")},
 		&cli.BoolFlag{Name: "showtoolactions", Value: true, Usage: "show '[calling toolname]' IRC actions when executing tools", Sources: envSrc("SOULSHACK_SHOWTOOLACTIONS")},
 		&cli.BoolFlag{Name: "urlwatcher", Usage: "enable passive URL watching and analysis", Sources: envSrc("SOULSHACK_URLWATCHER")},
@@ -226,6 +229,7 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 			Greeting:           resolveString(c, "greeting", y.greeting),
 			OpWatcher:          resolveBool(c, "opwatcher", y.opWatcher),
 			Tools:              resolveStringSlice(c, "tool", y.tools, y.toolsSet),
+			ToolDirs:           resolveStringSlice(c, "tooldir", y.toolDirs, y.toolDirsSet),
 			ShowThinkingAction: resolveBool(c, "showthinkingaction", y.showThinkingAction),
 			ShowToolActions:    resolveBool(c, "showtoolactions", y.showToolActions),
 			URLWatcher:         resolveBool(c, "urlwatcher", y.urlWatcher),

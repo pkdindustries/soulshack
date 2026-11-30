@@ -57,7 +57,17 @@ func cloneEvent(e *girc.Event) *girc.Event {
 	return &cp
 }
 
+// NewChatContext builds an event's chat context. parentctx bounds both the event
+// and any background work derived from it.
 func NewChatContext(parentctx context.Context, system core.System, ircclient *girc.Client, e *girc.Event, fatalCh chan<- error) (ChatContextInterface, context.CancelFunc) {
+	return NewEventChatContext(parentctx, parentctx, system, ircclient, e, fatalCh)
+}
+
+// NewEventChatContext builds an event's chat context whose own deadline derives from
+// eventctx (the handler's lifetime) while Background copies derive from botctx, so
+// background work outlives the handler but not the bot.
+func NewEventChatContext(eventctx, botctx context.Context, system core.System, ircclient *girc.Client, e *girc.Event, fatalCh chan<- error) (ChatContextInterface, context.CancelFunc) {
+	parentctx := eventctx
 	// Pin one config snapshot for the duration of this turn.
 	settings := system.GetConfig()
 	timedctx, cancel := context.WithTimeout(parentctx, settings.API.Timeout)
@@ -101,7 +111,7 @@ func NewChatContext(parentctx context.Context, system core.System, ircclient *gi
 		event:       ev,
 		args:        args,
 		fatalCh:     fatalCh,
-		parent:      parentctx,
+		parent:      botctx,
 		logger: core.GetLogger().With(
 			"request_id", requestID,
 			"channel", channel,
@@ -325,9 +335,15 @@ func (c *ChatContext) Reply(message string) {
 	c.client.Cmd.Reply(*c.event, message)
 }
 
-// NewChunkWriter splits model output into IRC-sized messages, aborting sends when c is canceled.
+// NewChunkWriter splits model output into IRC-sized messages. Sends abort only when the
+// bot's context ends, not c's own deadline: a turn that timed out still owes the channel
+// its error line and buffered text, and the consumer drains until the writer closes.
 func (c *ChatContext) NewChunkWriter(output chan<- string) core.ChunkWriter {
-	return NewChunkerWithContext(c, output, c.chunkSize())
+	parent := c.parent
+	if parent == nil {
+		parent = context.Background()
+	}
+	return NewChunkerWithContext(parent, output, c.chunkSize())
 }
 
 var _ core.ChunkWriter = (*Chunker)(nil)

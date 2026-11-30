@@ -122,7 +122,11 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 
 	reqMsgs := make([]messages.ChatMessage, 0, len(spec.History)+2)
 	reqMsgs = append(reqMsgs, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
-	reqMsgs = append(reqMsgs, spec.History...)
+	history := spec.History
+	if disableTools {
+		history = withoutToolBlocks(history)
+	}
+	reqMsgs = append(reqMsgs, history...)
 	reqMsgs = append(reqMsgs, task)
 
 	req := NewCompletionRequest(cfg, reqMsgs, cfg.Session.MaxContext, offeredTools)

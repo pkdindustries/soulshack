@@ -33,6 +33,9 @@ type compiledTrigger struct {
 type triggerMatch struct {
 	task            string
 	fallthroughFlag bool
+	// explicit marks a run someone asked for (a command trigger or an addressed message),
+	// as opposed to a passive match on channel traffic.
+	explicit bool
 }
 
 // AgentBehavior dispatches a YAML-configured agent when an IRC event matches one
@@ -152,6 +155,7 @@ func (b *AgentBehavior) execute(ctx irc.ChatContextInterface, event *girc.Event)
 
 	if acquired, reason := b.tryAcquire(); !acquired {
 		ctx.GetLogger().Warn("agent_trigger_dropped", "agent", b.agent.Name, "reason", reason)
+		b.notifyRefused(ctx, match)
 		close(done)
 		return done
 	}
@@ -174,6 +178,7 @@ func (b *AgentBehavior) execute(ctx irc.ChatContextInterface, event *girc.Event)
 	})
 	if err != nil {
 		ctx.GetLogger().Warn("agent_trigger_failed", "agent", b.agent.Name, "error", err)
+		b.notifyRefused(ctx, match)
 		close(done)
 		return done
 	}
@@ -182,6 +187,16 @@ func (b *AgentBehavior) execute(ctx irc.ChatContextInterface, event *girc.Event)
 	}
 	close(done)
 	return done
+}
+
+// notifyRefused tells the requester their run did not start. Only explicit requests
+// are answered: a passive trigger that matches ordinary chatter must not turn a
+// rate limit into a line per message, and silent agents never speak.
+func (b *AgentBehavior) notifyRefused(ctx irc.ChatContextInterface, match triggerMatch) {
+	if !match.explicit || b.agent.EffectiveReply() == "silent" {
+		return
+	}
+	ctx.Reply(fmt.Sprintf("%s is busy right now; try again shortly.", b.agent.Name))
 }
 
 func (b *AgentBehavior) tryAcquire() (ok bool, reason string) {
@@ -248,6 +263,7 @@ func (b *AgentBehavior) matchTrigger(ctx irc.ChatContextInterface, event *girc.E
 			return triggerMatch{
 				task:            task,
 				fallthroughFlag: ct.cfg.Fallthrough,
+				explicit:        ct.eventCmd == girc.PRIVMSG && (ct.cfg.Command != "" || ctx.IsAddressed()),
 			}, true
 		}
 	}

@@ -38,6 +38,8 @@ type yamlValues struct {
 	opWatcher          *bool
 	tools              []string
 	toolsSet           bool
+	toolDirs           []string
+	toolDirsSet        bool
 	showThinkingAction *bool
 	showToolActions    *bool
 	urlWatcher         *bool
@@ -322,6 +324,8 @@ func (y *yamlValues) applyBotKey(key string, v *yaml.Node) error {
 		return y.setBool("opwatcher", &y.opWatcher, v)
 	case "tool", "tools":
 		return y.setStringSlice("tool", &y.tools, &y.toolsSet, v)
+	case "tooldir", "tooldirs":
+		return y.setStringSlice("tooldir", &y.toolDirs, &y.toolDirsSet, v)
 	case "showthinkingaction":
 		return y.setBool("showthinkingaction", &y.showThinkingAction, v)
 	case "showtoolactions":
@@ -447,6 +451,8 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 		return y.setBool("opwatcher", &y.opWatcher, v)
 	case "tool", "tools":
 		return y.setStringSlice("tool", &y.tools, &y.toolsSet, v)
+	case "tooldir", "tooldirs":
+		return y.setStringSlice("tooldir", &y.toolDirs, &y.toolDirsSet, v)
 	case "showthinkingaction":
 		return y.setBool("showthinkingaction", &y.showThinkingAction, v)
 	case "showtoolactions":

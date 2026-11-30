@@ -1,9 +1,11 @@
 package behaviors
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lrstanley/girc"
 
@@ -13,7 +15,8 @@ import (
 const defaultMaxNickRetries = 5
 
 // NickErrorBehavior handles nick-already-in-use errors by attempting fallback nicks
-// before escalating to a fatal error if retries are exhausted.
+// before escalating to a fatal error if retries are exhausted. The retry budget is
+// per registration: a successful welcome (RPL_WELCOME) resets it.
 type NickErrorBehavior struct {
 	MaxRetries int
 
@@ -26,7 +29,7 @@ func (b *NickErrorBehavior) Name() string {
 }
 
 func (b *NickErrorBehavior) Events() []string {
-	return []string{girc.ERR_NICKNAMEINUSE}
+	return []string{girc.ERR_NICKNAMEINUSE, girc.RPL_WELCOME}
 }
 
 func (b *NickErrorBehavior) Check(ctx irc.ChatContextInterface, event *girc.Event) bool {
@@ -34,6 +37,13 @@ func (b *NickErrorBehavior) Check(ctx irc.ChatContextInterface, event *girc.Even
 }
 
 func (b *NickErrorBehavior) Execute(ctx irc.ChatContextInterface, event *girc.Event) {
+	if event != nil && event.Command == girc.RPL_WELCOME {
+		b.mu.Lock()
+		b.attempts = 0
+		b.mu.Unlock()
+		return
+	}
+
 	cfg := ctx.GetConfig()
 	colliding := cfg.Server.Nick
 	if event != nil && len(event.Params) > 1 && event.Params[1] != "" {
@@ -60,10 +70,32 @@ func (b *NickErrorBehavior) Execute(ctx irc.ChatContextInterface, event *girc.Ev
 	ctx.Nick(fallback)
 }
 
+const (
+	channelRejoinBaseDelay = 30 * time.Second
+	channelRejoinMaxDelay  = 10 * time.Minute
+)
+
+// channelRejoinCodes are join failures that can clear on their own (a slot frees up,
+// an invite or unban arrives), so the primary channel is retried with backoff.
+var channelRejoinCodes = map[string]bool{
+	girc.ERR_CHANNELISFULL:  true,
+	girc.ERR_INVITEONLYCHAN: true,
+	girc.ERR_BANNEDFROMCHAN: true,
+}
+
 // ChannelErrorBehavior handles channel join failure errors.
-// Recoverable errors and errors for non-configured channels are logged cleanly without
-// terminating the process; a bad key for the configured primary channel is treated as fatal.
-type ChannelErrorBehavior struct{}
+// Errors for non-configured channels are only logged. For the configured primary channel
+// a bad key is fatal, and full/invite-only/banned failures schedule a rejoin with backoff
+// so the bot does not sit connected in no channel.
+type ChannelErrorBehavior struct {
+	// RetryDelay overrides the rejoin backoff (attempt starts at 1), for tests.
+	RetryDelay func(attempt int) time.Duration
+
+	mu       sync.Mutex
+	attempts int
+	pending  bool
+	lastFail time.Time
+}
 
 var channelErrorReasons = map[string]string{
 	girc.ERR_NOSUCHCHANNEL:  "channel does not exist",
@@ -116,7 +148,88 @@ func (b *ChannelErrorBehavior) Execute(ctx irc.ChatContextInterface, event *girc
 		"primary_channel", isPrimary,
 	)
 
-	if isPrimary && code == girc.ERR_BADCHANNELKEY {
-		ctx.FatalError(fmt.Errorf("cannot join %s: %s", channel, reason))
+	if !isPrimary {
+		return
 	}
+	if code == girc.ERR_BADCHANNELKEY {
+		ctx.FatalError(fmt.Errorf("cannot join %s: %s", channel, reason))
+		return
+	}
+	if channelRejoinCodes[code] {
+		b.scheduleRejoin(ctx, configuredChannel)
+	}
+}
+
+// scheduleRejoin retries the primary channel after a backoff, one pending retry at a time.
+// A failed retry produces another join error, which schedules the next one.
+func (b *ChannelErrorBehavior) scheduleRejoin(ctx irc.ChatContextInterface, channel string) {
+	sys := ctx.GetSystem()
+	if sys == nil {
+		return
+	}
+
+	b.mu.Lock()
+	if b.pending {
+		b.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	// A long quiet spell means the last retry got in; start the backoff over.
+	if !b.lastFail.IsZero() && now.Sub(b.lastFail) > channelRejoinMaxDelay+channelRejoinMaxDelay/2 {
+		b.attempts = 0
+	}
+	b.lastFail = now
+	b.attempts++
+	attempt := b.attempts
+	b.pending = true
+	b.mu.Unlock()
+
+	delay := channelRejoinDelay(attempt)
+	if b.RetryDelay != nil {
+		delay = b.RetryDelay(attempt)
+	}
+	logger := ctx.GetLogger()
+	logger.Info("channel_rejoin_scheduled", "channel", channel, "attempt", attempt, "delay", delay.String())
+
+	clearPending := func() {
+		b.mu.Lock()
+		b.pending = false
+		b.mu.Unlock()
+	}
+	if !sys.Go(func(runCtx context.Context) {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-runCtx.Done():
+			clearPending()
+			return
+		case <-timer.C:
+		}
+		clearPending()
+
+		// Read the key fresh: the config may have changed while waiting.
+		key := ""
+		if cfg := sys.GetConfig(); cfg != nil && cfg.Server != nil {
+			key = cfg.Server.ChannelKey
+		}
+		logger.Info("channel_rejoining", "channel", channel, "attempt", attempt)
+		if key != "" {
+			ctx.JoinWithKey(channel, key)
+		} else {
+			ctx.Join(channel)
+		}
+	}) {
+		clearPending()
+	}
+}
+
+func channelRejoinDelay(attempt int) time.Duration {
+	delay := channelRejoinBaseDelay
+	for i := 1; i < attempt; i++ {
+		delay *= 2
+		if delay >= channelRejoinMaxDelay {
+			return channelRejoinMaxDelay
+		}
+	}
+	return delay
 }

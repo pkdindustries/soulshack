@@ -7,11 +7,9 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/alexschlessinger/pollytool/messages"
-	"github.com/alexschlessinger/pollytool/sessions"
 )
 
 func testMemory(t *testing.T, cfg Config) *Memory {
@@ -43,149 +41,6 @@ func requireExists(t *testing.T, m *Memory, key string, want bool) {
 	}
 	if exists != want {
 		t.Fatalf("session %q exists = %t, want %t", key, exists, want)
-	}
-}
-
-func TestCleanupUsesCurrentTTL(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		for _, ttl := range []time.Duration{0, time.Hour} {
-			t.Run(fmt.Sprintf("restart=%t/ttl=%s", restart, ttl), func(t *testing.T) {
-				// Future clock fakes idleness without racing the background worker.
-				cfg := Config{TTL: time.Minute, Now: func() time.Time { return time.Now().Add(10 * time.Minute) }}
-				if restart {
-					cfg.Path = filepath.Join(t.TempDir(), "sessions.db")
-				}
-				m := testMemory(t, cfg)
-				storeHistory(t, m, "#chan")
-				metadata, err := m.store.GetMetadata(context.Background(), "#chan")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if metadata.TTL != 0 {
-					t.Fatalf("named conversation has a stale storage policy: %s", metadata.TTL)
-				}
-				if restart {
-					m.Close()
-					cfg.TTL = ttl
-					m = testMemory(t, cfg)
-					if len(m.Keys()) != 0 {
-						t.Fatal("restarted memory unexpectedly loaded conversation keys")
-					}
-				} else {
-					m.SetTTL(ttl)
-				}
-				if err := m.expire(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-				requireExists(t, m, "#chan", true)
-				// A setting change and a sweep are not activity.
-				after, err := m.store.GetMetadata(context.Background(), "#chan")
-				if err != nil || !after.LastUsed.Equal(metadata.LastUsed) {
-					t.Fatalf("idle timestamp changed: metadata=%+v, err=%v", after, err)
-				}
-				m.SetTTL(time.Second)
-				if err := m.expire(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-				requireExists(t, m, "#chan", false)
-			})
-		}
-	}
-}
-
-func TestCleanupKeepsActiveConversations(t *testing.T) {
-	m := testMemory(t, Config{TTL: time.Second, Now: func() time.Time { return time.Now().Add(time.Hour) }})
-	if err := m.With(context.Background(), "#chan", func(c *Conversation) {
-		if err := c.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "active"}}); err != nil {
-			t.Fatal(err)
-		}
-		m.SetTTL(time.Nanosecond) // Must not wait on the turn itself.
-		if err := m.expire(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		requireExists(t, m, "#chan", true)
-		if c.Len() != 1 {
-			t.Fatal("cleanup cleared an active conversation")
-		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.expire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	requireExists(t, m, "#chan", false)
-}
-
-func TestCleanupLoopAndScratchExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := testMemory(t, Config{TTL: time.Second})
-		storeHistory(t, m, "#chan")
-		orphanName := scratchPrefix + "orphan"
-		orphan, err := m.store.Acquire(context.Background(), orphanName, sessions.AcquireOptions{Auto: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := orphan.AddMessage(context.Background(), messages.ChatMessage{Role: messages.MessageRoleUser, Content: "abandoned"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := orphan.Close(); err != nil {
-			t.Fatal(err)
-		}
-		// Named sessions' zero storage TTL must not disable cleanup.
-		time.Sleep(cleanupInterval + time.Second)
-		synctest.Wait()
-		requireExists(t, m, "#chan", false)
-		metadata, err := m.store.GetMetadata(context.Background(), orphanName)
-		if err != nil || metadata.TTL != scratchTTL {
-			t.Fatalf("scratch was governed by conversation TTL: metadata=%+v, err=%v", metadata, err)
-		}
-		m.SetTTL(0)
-		storeHistory(t, m, "#forever")
-		// TTL 0 must not disable scratch cleanup.
-		if err := m.WithScratch(context.Background(), func(active *Conversation) {
-			time.Sleep(scratchTTL + cleanupInterval)
-			synctest.Wait()
-			if _, err := m.store.GetMetadata(context.Background(), orphanName); err == nil {
-				t.Fatal("abandoned scratch session outlived its TTL")
-			}
-			if err := active.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "still active"}}); err != nil {
-				t.Fatalf("active scratch expired: %v", err)
-			}
-		}); err != nil {
-			t.Fatal(err)
-		}
-		requireExists(t, m, "#forever", true)
-		names, err := m.store.List(context.Background())
-		if err != nil || len(names) != 1 || names[0] != "#forever" {
-			t.Fatalf("scratch was not discarded after turn: names=%v, err=%v", names, err)
-		}
-		var wg sync.WaitGroup
-		for range 3 {
-			wg.Go(m.Close)
-		}
-		wg.Wait()
-		select {
-		case <-m.done:
-		default:
-			t.Fatal("Close returned before cleanup stopped")
-		}
-	})
-}
-
-func TestExpirePrunesIdleKeysFromMemory(t *testing.T) {
-	m := testMemory(t, Config{
-		TTL: time.Minute,
-		Now: func() time.Time { return time.Now().Add(10 * time.Minute) },
-	})
-	storeHistory(t, m, "alice|")
-	if keys := m.Keys(); len(keys) != 1 || keys[0] != "alice|" {
-		t.Fatalf("keys before expire = %v", keys)
-	}
-	if err := m.expire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if keys := m.Keys(); len(keys) != 0 {
-		t.Fatalf("keys after expire = %v, want empty", keys)
 	}
 }
 
@@ -315,47 +170,6 @@ func TestFailedEnterAndOpenDoNotLeakConvs(t *testing.T) {
 	}
 }
 
-func TestExpireDoesNotDeleteConversationUpdatedAfterListSummaries(t *testing.T) {
-	m := testMemory(t, Config{TTL: 40 * time.Millisecond})
-	storeHistory(t, m, "alice|")
-	// Wait past TTL so ListSummaries sees "alice|" as expired.
-	time.Sleep(60 * time.Millisecond)
-
-	hookRan := false
-	m.beforeExpireDelete = func(storedName string) {
-		if storedName != sessionName("alice|") {
-			return
-		}
-		hookRan = true
-		// Complete an entire fresh turn between ListSummaries and Delete:
-		// updates LastUsed to now, closes, and releases (refs == 0).
-		if err := m.With(context.Background(), "alice|", func(c *Conversation) {
-			if err := c.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "fresh message"}}); err != nil {
-				t.Errorf("append in hook failed: %v", err)
-			}
-		}); err != nil {
-			t.Errorf("turn in hook failed: %v", err)
-		}
-	}
-
-	if err := m.expire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if !hookRan {
-		t.Fatal("beforeExpireDelete hook did not run for expired candidate")
-	}
-
-	// The freshly updated conversation must NOT have been wiped.
-	requireExists(t, m, "alice|", true)
-	if keys := m.Keys(); len(keys) != 1 || keys[0] != "alice|" {
-		t.Fatalf("freshly updated key was pruned from Keys(): %v", keys)
-	}
-	snap, err := m.Inspect(context.Background(), "alice|")
-	if err != nil || !snap.Exists || len(snap.Messages) != 1 || snap.Messages[0].Content != "fresh message" {
-		t.Fatalf("fresh conversation data lost: snap=%+v err=%v", snap, err)
-	}
-}
-
 func TestInspectDoesNotUpdateLastUsed(t *testing.T) {
 	m := testMemory(t, Config{TTL: time.Hour})
 	storeHistory(t, m, "#chan")
@@ -379,11 +193,9 @@ func TestInspectDoesNotUpdateLastUsed(t *testing.T) {
 	}
 }
 
-func TestConcurrentWithScratchInspectExpireSetTTLAndCloseRace(t *testing.T) {
+func TestConcurrentWithScratchInspectSetTTLAndCloseRace(t *testing.T) {
 	m, err := New(Config{
 		TTL:           50 * time.Millisecond,
-		MaxMessages:   8,
-		MaxBytes:      1024,
 		MaxWaiters:    4,
 		MaxCachedKeys: 8,
 	})
@@ -441,15 +253,8 @@ func TestConcurrentWithScratchInspectExpireSetTTLAndCloseRace(t *testing.T) {
 		}()
 	}
 
-	// Concurrent expire sweeps & SetTTL toggles.
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for range 15 {
-			_ = m.expire(context.Background())
-			time.Sleep(time.Millisecond)
-		}
-	}()
+	// Concurrent SetTTL toggles.
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for i := range 15 {
