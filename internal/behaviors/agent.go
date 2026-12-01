@@ -6,22 +6,16 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/alexschlessinger/pollytool/subagent"
 	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/irc"
 	"pkdindustries/soulshack/internal/subagents"
-)
-
-const (
-	defaultAgentMaxConcurrent = 4
-	defaultAgentRateBurst     = 4
-	defaultAgentRateInterval  = 2 * time.Second
 )
 
 type compiledTrigger struct {
@@ -33,27 +27,23 @@ type compiledTrigger struct {
 type triggerMatch struct {
 	task            string
 	fallthroughFlag bool
-	// explicit marks a run someone asked for (a command trigger or an addressed message),
-	// as opposed to a passive match on channel traffic.
+	// explicit marks a run someone asked for (a command trigger, an addressed message,
+	// or a non-fallthrough private message), as opposed to a passive match on traffic.
 	explicit bool
 }
 
 // AgentBehavior dispatches a YAML-configured agent when an IRC event matches one
 // of its triggers. Each matched event launches an unprivileged background run
-// via subagents.Launch, bounded by a per-agent semaphore and token-bucket rate limiter.
+// via subagents.Launch, bounded by the agent's shared semaphore and token-bucket rate
+// limiter (the same one spawn_agent acquires when it starts this agent by name).
 type AgentBehavior struct {
 	agent    config.AgentConfig
 	tracker  *subagents.Tracker
+	limiter  *subagents.Limiter
 	triggers []compiledTrigger
 	events   []string
 
 	now func() time.Time
-
-	mu       sync.Mutex
-	active   int
-	tokens   float64
-	lastTick time.Time
-	inited   bool
 }
 
 var (
@@ -99,6 +89,7 @@ func NewAgentBehavior(agent config.AgentConfig, tracker *subagents.Tracker) (*Ag
 	return &AgentBehavior{
 		agent:    cloned,
 		tracker:  tracker,
+		limiter:  tracker.LimiterFor(cloned),
 		triggers: compiled,
 		events:   events,
 	}, nil
@@ -180,10 +171,22 @@ func (b *AgentBehavior) execute(ctx irc.ChatContextInterface, event *girc.Event)
 		Reply:          b.agent.EffectiveReply(),
 		Announce:       false,
 		OnFinish:       b.release,
+		OnReject:       b.releaseUnused,
+		Triggered:      true,
+		Passive:        !match.explicit,
 	})
 	if err != nil {
-		ctx.GetLogger().Warn("agent_trigger_failed", "agent", b.agent.Name, "error", err)
-		b.notifyRefused(ctx, match)
+		// "busy" is only true of capacity. An allowlist that matches no loaded tool never
+		// clears up on its own, so say that instead of inviting a retry.
+		if errors.Is(err, subagent.ErrNoMatchingTools) {
+			ctx.GetLogger().Error("agent_trigger_misconfigured", "agent", b.agent.Name, "error", err)
+			if match.explicit && b.agent.EffectiveReply() != "silent" {
+				ctx.Reply(fmt.Sprintf("%s is unavailable: its tools are not loaded.", b.agent.Name))
+			}
+		} else {
+			ctx.GetLogger().Warn("agent_trigger_failed", "agent", b.agent.Name, "error", err)
+			b.notifyRefused(ctx, match)
+		}
 		close(done)
 		return done
 	}
@@ -205,56 +208,19 @@ func (b *AgentBehavior) notifyRefused(ctx irc.ChatContextInterface, match trigge
 }
 
 func (b *AgentBehavior) tryAcquire() (ok bool, reason string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	maxConcurrent := b.agent.MaxConcurrent
-	if maxConcurrent <= 0 {
-		maxConcurrent = defaultAgentMaxConcurrent
-	}
-	burst := b.agent.RateBurst
-	if burst <= 0 {
-		burst = defaultAgentRateBurst
-	}
-	interval := b.agent.RateInterval
-	if interval <= 0 {
-		interval = defaultAgentRateInterval
-	}
 	nowFn := b.now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-
-	now := nowFn()
-	if !b.inited {
-		b.tokens = float64(burst)
-		b.lastTick = now
-		b.inited = true
-	} else if elapsed := now.Sub(b.lastTick); elapsed > 0 {
-		b.tokens += float64(elapsed) / float64(interval)
-		if b.tokens > float64(burst) {
-			b.tokens = float64(burst)
-		}
-		b.lastTick = now
-	}
-
-	if b.active >= maxConcurrent {
-		return false, "concurrency_limit"
-	}
-	if b.tokens < 1.0 {
-		return false, "rate_limit"
-	}
-	b.tokens -= 1.0
-	b.active++
-	return true, ""
+	return b.limiter.TryAcquire(nowFn())
 }
 
 func (b *AgentBehavior) release() {
-	b.mu.Lock()
-	if b.active > 0 {
-		b.active--
-	}
-	b.mu.Unlock()
+	b.limiter.Release()
+}
+
+func (b *AgentBehavior) releaseUnused() {
+	b.limiter.ReleaseUnused()
 }
 
 // matchTrigger is pure and stateless: it never mutates b and is safe to call
@@ -268,7 +234,7 @@ func (b *AgentBehavior) matchTrigger(ctx irc.ChatContextInterface, event *girc.E
 			return triggerMatch{
 				task:            task,
 				fallthroughFlag: ct.cfg.Fallthrough,
-				explicit:        ct.eventCmd == girc.PRIVMSG && (ct.cfg.Command != "" || ctx.IsAddressed()),
+				explicit:        ct.eventCmd == girc.PRIVMSG && (ct.cfg.Command != "" || ctx.IsAddressed() || (ctx.IsPrivate() && !ct.cfg.Fallthrough)),
 			}, true
 		}
 	}
@@ -375,7 +341,7 @@ func matchSingleTrigger(ct compiledTrigger, ctx irc.ChatContextInterface, event 
 		return rawMsg, true
 
 	case girc.TOPIC:
-		if len(event.Params) < 2 || !girc.IsValidChannel(event.Params[0]) {
+		if len(event.Params) < 2 || !irc.IsChannel(event.Params[0]) {
 			return "", false
 		}
 		if ct.matchRe != nil && !ct.matchRe.MatchString(event.Last()) {
@@ -387,7 +353,7 @@ func matchSingleTrigger(ct compiledTrigger, ctx irc.ChatContextInterface, event 
 		return fmt.Sprintf("TOPIC %s", strings.Join(event.Params, " ")), true
 
 	case girc.JOIN:
-		if len(event.Params) < 1 || !girc.IsValidChannel(event.Params[0]) {
+		if len(event.Params) < 1 || !irc.IsChannel(event.Params[0]) {
 			return "", false
 		}
 		if ct.cfg.TargetSelf {
@@ -408,7 +374,7 @@ func matchSingleTrigger(ct compiledTrigger, ctx irc.ChatContextInterface, event 
 		return fmt.Sprintf("JOIN %s", strings.Join(event.Params, " ")), true
 
 	case girc.MODE:
-		if len(event.Params) < 2 || !girc.IsValidChannel(event.Params[0]) {
+		if len(event.Params) < 2 || !irc.IsChannel(event.Params[0]) {
 			return "", false
 		}
 		if !matchModeTrigger(ctx, event, ct.cfg.Mode, ct.cfg.TargetSelf, caseMapping) {
@@ -425,11 +391,11 @@ func matchSingleTrigger(ct compiledTrigger, ctx irc.ChatContextInterface, event 
 }
 
 func eventChannel(ctx irc.ChatContextInterface, event *girc.Event) string {
-	if event != nil && len(event.Params) > 0 && girc.IsValidChannel(event.Params[0]) {
+	if event != nil && len(event.Params) > 0 && irc.IsChannel(event.Params[0]) {
 		return event.Params[0]
 	}
 	if ctx != nil {
-		if key := ctx.GetConversationKey(); girc.IsValidChannel(key) {
+		if key := ctx.GetConversationKey(); irc.IsChannel(key) {
 			return key
 		}
 	}

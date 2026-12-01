@@ -1,7 +1,9 @@
 package bot_test
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/alexschlessinger/pollytool/subagent"
+	"github.com/alexschlessinger/pollytool/tools"
 	"github.com/urfave/cli/v3"
 
 	"pkdindustries/soulshack/internal/bot"
@@ -406,4 +409,179 @@ func TestNewSystemResolvesAgentToolPaths(t *testing.T) {
 			t.Fatal("expected broken agent tool path to fail validation")
 		}
 	})
+}
+
+// writeEchoShellTool writes a shell tool whose --execute output is reply.
+func writeEchoShellTool(t *testing.T, path, schemaTitle, reply string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		`if [ "$1" = "--schema" ]; then` + "\n" +
+		`  printf '{"title":"` + schemaTitle + `","description":"test tool","type":"object","properties":{}}\n'` + "\n" +
+		"  exit 0\nfi\n" +
+		"printf '" + reply + "\\n'\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Each agent's path-loaded tools live in its own registry: a glob never reaches another
+// agent's private tool, and same-named private tools do not replace each other.
+func TestAgentPrivateToolsAreIsolatedPerAgent(t *testing.T) {
+	dir := t.TempDir()
+	alphaTool := writeEchoShellTool(t, filepath.Join(dir, "alpha", "search.sh"), "search", "alpha-ran")
+	betaTool := writeEchoShellTool(t, filepath.Join(dir, "beta", "search.sh"), "search", "beta-ran")
+	adminTool := writeEchoShellTool(t, filepath.Join(dir, "admin", "bravo.sh"), "run", "bravo-ran")
+
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.Sandbox = false
+	cfg.Agents = []config.AgentConfig{
+		{Name: "alpha", Tools: []string{alphaTool, "*"}},
+		{Name: "beta", Tools: []string{betaTool}},
+		{Name: "admin-only", Tools: []string{adminTool}},
+	}
+	sys, err := bot.NewSystem(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+	alpha, beta, admin := sys.GetAgentToolRegistry("alpha"), sys.GetAgentToolRegistry("Beta"), sys.GetAgentToolRegistry("admin-only")
+	if alpha == beta || alpha == admin || alpha == sys.GetToolRegistry() {
+		t.Fatal("agents with private tools must each get their own registry")
+	}
+	if _, ok := alpha.Get("bravo__run"); ok {
+		t.Fatal("alpha's registry exposes admin-only's private tool")
+	}
+	if _, ok := admin.Get("search__search"); ok {
+		t.Fatal("admin-only's registry exposes another agent's private tool")
+	}
+
+	run := func(reg *tools.ToolRegistry) string {
+		t.Helper()
+		tool, ok := reg.Get("search__search")
+		if !ok {
+			t.Fatal("search__search missing from the agent's own registry")
+		}
+		out, err := tool.Execute(t.Context(), map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	if got := run(alpha); got != "alpha-ran" {
+		t.Fatalf("alpha's search ran %q, want its own script", got)
+	}
+	if got := run(beta); got != "beta-ran" {
+		t.Fatalf("beta's search ran %q, want its own script", got)
+	}
+}
+
+func captureDefaultLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestAgentToolNameCollisionWarnsRegardlessOfSpecOrder(t *testing.T) {
+	dir := t.TempDir()
+	mainTool := writeEchoShellTool(t, filepath.Join(dir, "main", "search.sh"), "search", "main-ran")
+	privA := writeEchoShellTool(t, filepath.Join(dir, "privA", "search.sh"), "search", "privA-ran")
+	privB := writeEchoShellTool(t, filepath.Join(dir, "privB", "search.sh"), "search", "privB-ran")
+
+	cases := []struct {
+		name       string
+		botTools   []string
+		agentTools []string
+		wantRun    string
+	}{
+		{
+			name:       "main before private path",
+			botTools:   []string{mainTool},
+			agentTools: []string{mainTool, privA},
+			wantRun:    "privA-ran",
+		},
+		{
+			name:       "private path before main path",
+			botTools:   []string{mainTool},
+			agentTools: []string{privA, mainTool},
+			wantRun:    "privA-ran",
+		},
+		{
+			name:       "private path before bare tool name",
+			botTools:   []string{mainTool},
+			agentTools: []string{privA, "search__search"},
+			wantRun:    "privA-ran",
+		},
+		{
+			name:       "two private paths with same tool name",
+			agentTools: []string{privA, privB},
+			wantRun:    "privB-ran",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureDefaultLogs(t)
+			cfg := mocktest.DefaultTestConfig()
+			cfg.Bot.Sandbox = false
+			cfg.Bot.Tools = tc.botTools
+			cfg.Agents = []config.AgentConfig{
+				{Name: "alpha", Tools: tc.agentTools},
+			}
+			sys, err := bot.NewSystem(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+			logged := logs.String()
+			if !strings.Contains(logged, "agent_tool_name_collision") {
+				t.Fatalf("expected agent_tool_name_collision warning in logs:\n%s", logged)
+			}
+			if !strings.Contains(logged, "tool_errors=1") {
+				t.Fatalf("expected tool_errors=1 in startup summary:\n%s", logged)
+			}
+
+			tool, ok := sys.GetAgentToolRegistry("alpha").Get("search__search")
+			if !ok {
+				t.Fatal("search__search missing from alpha's registry")
+			}
+			out, err := tool.Execute(t.Context(), map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(out); got != tc.wantRun {
+				t.Fatalf("search__search ran %q, want %q", got, tc.wantRun)
+			}
+		})
+	}
+}
+
+func TestNewSystemWarnsOnUnsatisfiableAgentTools(t *testing.T) {
+	logs := captureDefaultLogs(t)
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.Sandbox = false
+	cfg.Agents = []config.AgentConfig{
+		{Name: "starved", Tools: []string{"nonexistent__tool"}},
+	}
+	sys, err := bot.NewSystem(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+	logged := logs.String()
+	if !strings.Contains(logged, "agent_tools_unsatisfiable") {
+		t.Fatalf("expected agent_tools_unsatisfiable warning in logs:\n%s", logged)
+	}
+	if !strings.Contains(logged, "tool_errors=1") {
+		t.Fatalf("expected tool_errors=1 in startup summary:\n%s", logged)
+	}
 }

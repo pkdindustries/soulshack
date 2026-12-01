@@ -22,7 +22,8 @@ if [[ "${1:-}" == "--schema" ]]; then
     }
   },
   "required": ["query"],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "sandbox": {"allowNetwork": true, "passEnv": ["PERPLEXITY_API_KEY"]}
 }
 SCHEMA
   exit 0
@@ -59,9 +60,10 @@ if [[ "${1:-}" == "--execute" ]]; then
   body=$(jq -n --arg model "${PERPLEXITY_MODEL:-sonar}" --arg query "$query" \
     '{model: $model, messages: [{role: "user", content: $query}]}')
 
-  # Pass the API key through a JSON-escaped curl config on stdin so it never
-  # appears in argv and cannot inject curl config directives.
-  auth_header=$(jq -Rn --arg key "$PERPLEXITY_API_KEY" '"Authorization: Bearer " + $key')
+  # jq reads the API key from its environment and curl reads the JSON-escaped header
+  # from a config on stdin, so the key never appears in any argv (visible to other
+  # users through ps) and cannot inject curl config directives.
+  auth_header=$(jq -n '"Authorization: Bearer " + env.PERPLEXITY_API_KEY')
   status=0
   response=$(curl --silent --show-error --proto '=https' --max-redirs 0 --max-time "$timeout" \
     --config - --data "$body" https://api.perplexity.ai/chat/completions <<CONFIG

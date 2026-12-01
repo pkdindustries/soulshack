@@ -97,8 +97,8 @@ For example, a YAML agent with `command: "!research"` handles `!research ...` be
 -   **Shutdown watcher**: A child `runCtx` cancels on either parent `ctx` cancellation (`SIGINT`/`SIGTERM`, triggering `ircClient.Quit`) or early `bot.Run` exit (triggering `ircClient.Close` and waiting for the watcher goroutine to exit, preventing goroutine leaks).
 -   **Reconnect loop**:
     -   Reconnects on both connection errors **and** unexpected clean `Connect() == nil` server disconnects unless `ctx.Err() != nil` or `fatalErr` fired.
-    -   Resets the consecutive retry counter whenever `girc.CONNECTED` fires, so transient disconnects over long uptimes never permanently exhaust `maxRetries`.
-    -   Uses capped exponential backoff with jitter (`2s` base doubling up to `60s` cap, `±25%` jitter) and exits immediately if `ctx` cancels or `fatalErr` fires during backoff.
+    -   Resets the consecutive retry counter only after a session that reached `girc.CONNECTED` and stayed up for 60s, so transient disconnects over long uptimes never permanently exhaust `maxRetries`, while a session the server drops moments after welcome keeps backing off instead of reconnecting every ~2s.
+    -   Uses capped exponential backoff with jitter (`2s` base doubling up to `60s` cap, `±25%` jitter), gives up after 8 consecutive failed or unstable attempts (about three minutes), and exits immediately if `ctx` cancels or `fatalErr` fires during backoff.
 -   **Graceful drain (`System.Close(ctx)`)**: Deferred in `bot.Run` with a bounded shutdown timeout (`10s`). Marks the system closing (rejecting new `Go`, `AddTool`, and `RemoveTool` work), cancels the system run context, waits for all tracked goroutines and in-flight tool mutations to drain within `ctx`, and then closes `ToolRegistry` (terminating MCP servers/tool resources) and `Memory` (stopping background sweeps and closing SQLite).
 
 ## Key Interfaces
@@ -142,7 +142,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 
 ### Conversations & Memory (`internal/memory`)
 
--   One `pollytool` session per conversation key (channel or PM nick, case-folded per server `CASEMAPPING`), leased to one turn at a time.
+-   One `pollytool` session per conversation key (channel, or PM `acct:<account>` when the server sends `account-tag` / `host:<nick>!<ident>@<host>` when unauthenticated, case-folded per server `CASEMAPPING`), leased to one turn at a time.
 -   Stored in `--sessiondb` (SQLite, default TTL `0`) or in memory (default TTL `10m`).
 -   **Queues & caches** (stored transcripts are not trimmed; request size is bounded by `maxcontext` compaction, storage by idle expiry and `/clear`):
     -   Per-key waiter queues are bounded (default `16`), returning `memory.ErrConversationBusy` under burst load.
@@ -150,7 +150,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 -   **Expiry**: polly owns it. The store reads the conversations' TTL live from `Memory` (`StoreConfig.NamedSessionTTL`), so `--sessionduration` / `/set sessionduration` applies to every stored conversation at once: polly retires an idle one when it is next acquired, hides it from `/stats`, and deletes it in its background sweep (`1m` interval). Scratch sessions carry a `1h` orphan TTL.
 -   **Request-time budget (`internal/llm/budget.go`)**:
     -   Polly's floor (system prompt + tool schemas) is sent whole; `llm.MinContext` = floor + message floor + one page, enforced at startup, `/set`, and `/tools add`.
-    -   Long incoming messages and large tool outputs spill to artifacts (`read_artifact`); over 90% of `maxcontext`, polly clears read tool results and then summarizes older exchanges (`read_transcript` reaches retained history).
+    -   Long incoming messages and large tool outputs spill to artifacts (`list_artifacts`, `read_artifact`); over 90% of `maxcontext`, polly clears read tool results and then summarizes older exchanges (`read_transcript` reaches retained history). Only read-only recall built-ins are offered (`restore_artifact` is omitted on all turns).
     -   A failed turn keeps partial output and replies `Stopped:`.
 
 ### `LLM` & Unified Agent Runner (`internal/subagents`)
@@ -171,7 +171,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 
 1.  **Configuration & Secrets**:
     -   Strict YAML parser rejects unknown/duplicate keys (including inside `agents:` and `triggers:`) and validates all ranges/hostmasks/patterns/regexes before connecting.
-    -   `bot.NewSystem` scrubs all `SOULSHACK_*` environment variables from the process environment before sandbox probing, tool `--schema` discovery, or subprocess execution (protecting API keys, SASL passwords, and channel keys in both `--sandbox=true` and `--sandbox=false` modes).
+    -   `main` re-executes the binary in place (same PID) with all `SOULSHACK_*` variables stripped from the launch environment and passes their values to the new image over an inherited unlinked temporary file descriptor (`hideLaunchEnv`), so they are absent from `/proc/<pid>/environ` and `KERN_PROCARGS2`; `bot.NewSystem` then unsets the Go-level copies before sandbox probing, tool `--schema` discovery, or subprocess execution (protecting API keys, SASL passwords, and channel keys in both `--sandbox=true` and `--sandbox=false` modes). Secrets given as command-line flags remain visible in `argv`, and non-Unix builds only get the in-process unset.
     -   `/set` redacts secret settings before debug logging; `/get` masks API keys.
 2.  **Admin Authorization**:
     -   Fail-closed by default: empty `--admins` denies all admin commands and admin IRC tools.

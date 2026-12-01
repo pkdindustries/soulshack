@@ -145,7 +145,13 @@ func (c *ToolsCommand) addTool(turn core.ChatContextInterface, toolPath string) 
 		return
 	}
 
-	result, err := sys.AddTool(toolPath, llm.CheckContextBudget)
+	// The floor must count each YAML agent's own registry, private tools included,
+	// overlaid on the trial candidate so a rejected reload never closes a live MCP client.
+	live := sys.GetToolRegistry()
+	check := func(cfg *config.Configuration, registry *tools.ToolRegistry) error {
+		return llm.CheckContextBudgetFor(cfg, registry, llm.AgentRegistryForTrial(live, registry, sys.GetAgentToolRegistry))
+	}
+	result, err := sys.AddTool(toolPath, check)
 	if err != nil {
 		if errors.Is(err, core.ErrToolBudgetRejected) {
 			turn.Reply(fmt.Sprintf("Not added: %v", err))
@@ -177,7 +183,9 @@ func validateToolAddSpec(spec string, cfg *config.Configuration, registry *tools
 	}
 
 	// 2. Exact match (or canonicalized realpath match) against startup-configured or active tools.
-	specReal, specRealErr := canonicalPath(spec)
+	// Strip any MCP multi-server #servername suffix before resolving filesystem paths.
+	specPath, specServer := tools.ParseServerSpec(spec)
+	specReal, specRealErr := canonicalPath(specPath)
 	matchesAllowedSpec := func(existing string) bool {
 		if existing == "" {
 			return false
@@ -186,7 +194,11 @@ func validateToolAddSpec(spec string, cfg *config.Configuration, registry *tools
 			return true
 		}
 		if specRealErr == nil {
-			if existingReal, err := canonicalPath(existing); err == nil && existingReal == specReal {
+			existingPath, existingServer := tools.ParseServerSpec(existing)
+			if existingServer != "" && existingServer != specServer {
+				return false
+			}
+			if existingReal, err := canonicalPath(existingPath); err == nil && existingReal == specReal {
 				return true
 			}
 		}
@@ -216,6 +228,9 @@ func validateToolAddSpec(spec string, cfg *config.Configuration, registry *tools
 	// 3. Filesystem path strictly inside an explicitly configured allowed directory.
 	if len(allowedDirs) > 0 && specRealErr == nil {
 		for _, dir := range allowedDirs {
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
 			dirReal, err := canonicalPath(dir)
 			if err != nil {
 				continue

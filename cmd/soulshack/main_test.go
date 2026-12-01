@@ -11,6 +11,19 @@ import (
 	"pkdindustries/soulshack/internal/config"
 )
 
+func TestMain(m *testing.M) {
+	// Keep cmd/soulshack tests isolated from SOULSHACK_* variables in the host
+	// environment, except when running as the re-exec subprocess helper.
+	if os.Getenv("REEXEC_TEST_MODE") == "" {
+		for _, entry := range os.Environ() {
+			if name, _, ok := strings.Cut(entry, "="); ok && isSoulshackEnvName(name) {
+				_ = os.Unsetenv(name)
+			}
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func TestRunShowsHelpWhenNoArgsAndNoEnv(t *testing.T) {
 	var out, errOut bytes.Buffer
 	ran := false

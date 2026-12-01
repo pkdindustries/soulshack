@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"unicode/utf8"
 
@@ -47,6 +48,53 @@ func MinContext(cfg *config.Configuration, registry *tools.ToolRegistry) int {
 	return MinContextFor(cfg, registry, nil)
 }
 
+// AgentRegistryForTrial adapts an agent-registry lookup so trial tool loads evaluate
+// YAML agents against candidate (the trial registry) instead of live, while preserving
+// each agent's private tools overlaid on top of candidate.
+func AgentRegistryForTrial(live, candidate *tools.ToolRegistry, lookup func(string) *tools.ToolRegistry) func(string) *tools.ToolRegistry {
+	if candidate == live || live == nil || lookup == nil {
+		return lookup
+	}
+	return func(name string) *tools.ToolRegistry {
+		r := lookup(name)
+		if r == nil || r == live {
+			return candidate
+		}
+		merged := tools.NewToolRegistry(nil)
+		if candidate != nil {
+			for _, tool := range candidate.All() {
+				if tool != nil {
+					merged.Register(tool)
+				}
+			}
+		}
+		for _, tool := range r.All() {
+			if tool == nil {
+				continue
+			}
+			liveTool, ok := live.Get(tool.GetName())
+			if !ok || !sameToolValue(tool, liveTool) {
+				merged.Register(tool)
+			}
+		}
+		return merged
+	}
+}
+
+func sameToolValue(a, b tools.Tool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return false
+}
+
 // MinContextFor computes MinContext using agentRegistry (when non-nil) to look up each
 // YAML agent's visible tool registry.
 func MinContextFor(cfg *config.Configuration, registry *tools.ToolRegistry, agentRegistry func(string) *tools.ToolRegistry) int {
@@ -54,14 +102,34 @@ func MinContextFor(cfg *config.Configuration, registry *tools.ToolRegistry, agen
 	if registry != nil {
 		offered = registry.All()
 	}
-	floor := contextFloorFor(cfg.Bot.Prompt, offered, true)
-	if cfg.Bot.Subagents {
-		floor = max(floor, contextFloorFor(fmt.Sprintf(childPrompt, cfg.Server.Nick), offered, true))
+	// A main turn runs on the live registry, so its request carries that registry's
+	// sandbox context; children and agents run on standalone snapshots, which have none.
+	mainModel, childModel := "", ""
+	if cfg.Model != nil {
+		mainModel = cfg.Model.Model
+		childModel = mainModel
+	}
+	mainPrompt := ""
+	subagentsEnabled := false
+	if cfg.Bot != nil {
+		mainPrompt = cfg.Bot.Prompt
+		subagentsEnabled = cfg.Bot.Subagents
+		if cfg.Bot.SubagentModel != "" {
+			childModel = cfg.Bot.SubagentModel
+		}
+	}
+	nick := ""
+	if cfg.Server != nil {
+		nick = cfg.Server.Nick
+	}
+	floor := contextFloorWith(mainPrompt, offered, true, mainModel, sandboxContextOf(registry))
+	if subagentsEnabled {
+		floor = max(floor, contextFloorWith(fmt.Sprintf(childPrompt, nick), offered, true, childModel, ""))
 	}
 	for _, agent := range cfg.Agents {
 		prompt := strings.TrimSpace(agent.Prompt)
 		if prompt == "" {
-			prompt = fmt.Sprintf(childPrompt, cfg.Server.Nick)
+			prompt = fmt.Sprintf(childPrompt, nick)
 		}
 		reg := registry
 		if agentRegistry != nil {
@@ -70,7 +138,11 @@ func MinContextFor(cfg *config.Configuration, registry *tools.ToolRegistry, agen
 			}
 		}
 		agentTools := filterAllowedTools(reg, agent.Tools)
-		floor = max(floor, contextFloorFor(prompt, agentTools, false))
+		agentModel := childModel
+		if model := strings.TrimSpace(agent.Model); model != "" {
+			agentModel = model
+		}
+		floor = max(floor, contextFloorWith(prompt, agentTools, false, agentModel, ""))
 	}
 	return floor + messageFloorTokens + pageFloorTokens
 }
@@ -101,12 +173,34 @@ func contextFloor(prompt string, offered []tools.Tool) int {
 // contextFloorFor computes the token overhead of prompt plus only the actually offered
 // tools and (when includeBuiltins is true) polly's private built-in tool schemas.
 func contextFloorFor(prompt string, offered []tools.Tool, includeBuiltins bool) int {
+	return contextFloorWith(prompt, offered, includeBuiltins, "", "")
+}
+
+// sandboxContextOf is the sandbox description polly adds to every request an agent over
+// registry sends, or "" when it adds none.
+func sandboxContextOf(registry *tools.ToolRegistry) string {
+	if registry == nil {
+		return ""
+	}
+	text, err := registry.SandboxContext()
+	if err != nil {
+		return ""
+	}
+	return text
+}
+
+// contextFloorWith is contextFloorFor for a request that also carries what polly adds to
+// a real turn: the model context block for model (when set) and sandboxContext, the
+// source registry's sandbox description (when non-empty). Leaving them out undercounts
+// the floor by a few hundred tokens.
+func contextFloorWith(prompt string, offered []tools.Tool, includeBuiltins bool, model, sandboxContext string) int {
 	reg := tools.NewToolRegistry(offered)
 	defer reg.Close()
 
 	agentCfg := llm.AgentConfig{}
 	if includeBuiltins {
 		agentCfg.ArtifactStore = noopArtifactStore{}
+		agentCfg.Builtins = readOnlyBuiltins()
 	} else {
 		agentCfg.Builtins = []string{}
 		if len(offered) == 0 {
@@ -119,13 +213,22 @@ func contextFloorFor(prompt string, offered []tools.Tool, includeBuiltins bool) 
 
 	probe := messages.ChatMessage{Role: messages.MessageRoleUser, Content: "x"}
 	msgs := make([]messages.ChatMessage, 0, 2)
-	if prompt = strings.TrimSpace(prompt); prompt != "" {
-		msgs = append(msgs, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
+	// The probe registry is standalone and adds no sandbox block of its own, so the
+	// source registry's text stands in for it on the system message.
+	system := strings.TrimSpace(prompt)
+	if sandboxContext = strings.TrimSpace(sandboxContext); sandboxContext != "" {
+		if system != "" {
+			system += "\n\n"
+		}
+		system += sandboxContext
+	}
+	if system != "" {
+		msgs = append(msgs, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: system})
 	}
 	msgs = append(msgs, probe)
 
 	var floor int
-	_, _ = agent.Run(context.Background(), &llm.CompletionRequest{Messages: msgs}, &llm.AgentCallbacks{
+	_, _ = agent.Run(context.Background(), &llm.CompletionRequest{Model: model, Messages: msgs}, &llm.AgentCallbacks{
 		BeforeFirstRequest: func(stats llm.ProjectionStats) error {
 			floor = max(0, stats.RequestEstimatedTokens-llm.EstimateMessageTokens(probe))
 			return errFloorProbe
@@ -145,6 +248,13 @@ func messageShare(budget, floor int) int {
 
 // boundMessage replaces a message over share with head, tail and an artifact receipt.
 func boundMessage(ctx context.Context, store artifacts.Store, msg messages.ChatMessage, share int) (messages.ChatMessage, error) {
+	return boundMessageFor(ctx, store, msg, share, true)
+}
+
+// boundMessageFor is boundMessage for a turn that may not offer read_artifact: the
+// receipt only points at the tool when readable is true. The artifact is stored either
+// way, so a later turn with the tool can still read the message in full.
+func boundMessageFor(ctx context.Context, store artifacts.Store, msg messages.ChatMessage, share int, readable bool) (messages.ChatMessage, error) {
 	if store == nil || llm.EstimateMessageTokens(msg) <= share {
 		return msg, nil
 	}
@@ -153,6 +263,9 @@ func boundMessage(ctx context.Context, store artifacts.Store, msg messages.ChatM
 		return msg, fmt.Errorf("store long message: %w", err)
 	}
 	receipt := fmt.Sprintf("[message stored as artifact %s; %d bytes; %d lines. Use read_artifact to read it in full.]", ref.ID, ref.Bytes, ref.Lines)
+	if !readable {
+		receipt = fmt.Sprintf("[message stored as artifact %s; %d bytes; %d lines. Only the start and end are shown here.]", ref.ID, ref.Bytes, ref.Lines)
+	}
 	const gap = "\n[...]\n"
 	// Polly's 4 bytes/token, less envelope slack.
 	room := max(0, share*4-len(receipt)-len(gap)-64)

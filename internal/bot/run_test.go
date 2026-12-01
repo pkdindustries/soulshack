@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -143,7 +144,9 @@ func TestEventHandlersTrackedBySystemCloseAndRecoverPanics(t *testing.T) {
 	client := newIRCClient(cfg)
 	fatalErr := make(chan error, 1)
 	var connected atomic.Bool
-	registerEventHandlers(context.Background(), sys, client, reg, fatalErr, &connected)
+	registerEventHandlers(context.Background(), sys, client, reg, fatalErr, func() {
+		connected.Store(true)
+	})
 
 	// CONNECTED handler sets connected flag.
 	client.RunHandlers(&girc.Event{Command: girc.CONNECTED})
@@ -281,7 +284,11 @@ func TestRunConnectLoopReconnectsOnCleanEOFAndResetsAfterConnected(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var connected atomic.Bool
+	var connectedAt atomic.Pointer[time.Time]
+	markConnected := func() {
+		t := time.Now()
+		connectedAt.Store(&t)
+	}
 	var attempts int
 	var recordedDelays []time.Duration
 
@@ -311,18 +318,18 @@ func TestRunConnectLoopReconnectsOnCleanEOFAndResetsAfterConnected(t *testing.T)
 			case 1, 2:
 				return errors.New("dial refused")
 			case 3:
-				connected.Store(true)
+				markConnected()
 				return nil // unexpected clean EOF
 			case 4:
 				return errors.New("transient dns error")
 			case 5:
-				connected.Store(true)
+				markConnected()
 				return errors.New("connection reset by peer")
 			case 6:
-				connected.Store(true)
+				markConnected()
 				return nil // another clean EOF
 			case 7:
-				connected.Store(true)
+				markConnected()
 				cancel()
 				return nil
 			default:
@@ -330,8 +337,13 @@ func TestRunConnectLoopReconnectsOnCleanEOFAndResetsAfterConnected(t *testing.T)
 				return nil
 			}
 		},
-		connected.Load,
-		func() { connected.Store(false) },
+		func() (time.Time, bool) {
+			if t := connectedAt.Load(); t != nil {
+				return *t, true
+			}
+			return time.Time{}, false
+		},
+		func() { connectedAt.Store(nil) },
 		make(chan error, 1),
 		policy,
 		nil,
@@ -381,7 +393,7 @@ func TestRunConnectLoopStopsAtMaxRetriesAndFatalAndCancel(t *testing.T) {
 				attempts++
 				return errors.New("unreachable")
 			},
-			func() bool { return false },
+			func() (time.Time, bool) { return time.Time{}, false },
 			nil,
 			make(chan error, 1),
 			policy,
@@ -421,7 +433,7 @@ func TestRunConnectLoopStopsAtMaxRetriesAndFatalAndCancel(t *testing.T) {
 				fatalCh <- sentinel
 				return nil
 			},
-			func() bool { return true },
+			func() (time.Time, bool) { return time.Now(), true },
 			nil,
 			fatalCh,
 			policy,
@@ -458,7 +470,7 @@ func TestRunConnectLoopStopsAtMaxRetriesAndFatalAndCancel(t *testing.T) {
 			loopErr = runConnectLoop(
 				ctx,
 				func() error { return errors.New("dial failed") },
-				func() bool { return false },
+				func() (time.Time, bool) { return time.Time{}, false },
 				nil,
 				make(chan error, 1),
 				policy,
@@ -565,5 +577,179 @@ func TestBehaviorAndCommandRegistryWiringForYAMLAgents(t *testing.T) {
 	// NonAddressedBehavior must NOT have run because second-watcher did not fall through.
 	if replies := ctx.AllReplies(); len(replies) != 1 || replies[0] != "from second-watcher" {
 		t.Fatalf("replies = %q, want only [from second-watcher]", replies)
+	}
+}
+
+// A session the server drops moments after welcome must keep backing off and
+// eventually give up, instead of resetting to the base delay on every cycle.
+func TestRunConnectLoopBacksOffForUnstableSessions(t *testing.T) {
+	clock := time.Unix(0, 0)
+	var connectedAt atomic.Pointer[time.Time]
+	var attempts int
+	var delays []time.Duration
+	// uptimes is how long each attempt stays connected before the server drops it.
+	uptimes := []time.Duration{3 * time.Second, 3 * time.Second, 2 * time.Minute, 3 * time.Second, 3 * time.Second}
+
+	policy := reconnectPolicy{
+		maxRetries:  3,
+		stableAfter: time.Minute,
+		now:         func() time.Time { return clock },
+		baseDelay:   2 * time.Second,
+		maxDelay:    60 * time.Second,
+		sleep: func(_ context.Context, _ <-chan error, d time.Duration) (error, bool) {
+			delays = append(delays, d)
+			return nil, false
+		},
+	}
+	err := runConnectLoop(
+		context.Background(),
+		func() error {
+			if attempts >= len(uptimes) {
+				t.Fatalf("unexpected attempt %d", attempts+1)
+			}
+			t := clock
+			connectedAt.Store(&t)
+			clock = clock.Add(uptimes[attempts])
+			attempts++
+			return nil
+		},
+		func() (time.Time, bool) {
+			if t := connectedAt.Load(); t != nil {
+				return *t, true
+			}
+			return time.Time{}, false
+		},
+		func() { connectedAt.Store(nil) },
+		make(chan error, 1),
+		policy,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "without staying connected") {
+		t.Fatalf("err = %v, want the loop to give up on a flapping session", err)
+	}
+	// Flap, flap (backoff grows), a stable 2m session (budget resets, so its drop is failure 1),
+	// then two more flaps exhaust the budget of 3.
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 2 * time.Second, 4 * time.Second}
+	if !slices.Equal(delays, want) {
+		t.Fatalf("delays = %v, want %v", delays, want)
+	}
+	if attempts != len(uptimes) {
+		t.Fatalf("attempts = %d, want %d", attempts, len(uptimes))
+	}
+}
+
+func TestDefaultReconnectPolicyValues(t *testing.T) {
+	p := defaultReconnectPolicy()
+	if p.maxRetries != 8 {
+		t.Fatalf("maxRetries = %d, want 8", p.maxRetries)
+	}
+	if p.stableAfter != 60*time.Second {
+		t.Fatalf("stableAfter = %v, want 60s", p.stableAfter)
+	}
+}
+
+// Slow dial/handshake/SASL time before CONNECTED must not count toward stableAfter:
+// a 55s handshake followed by a 5s connected session is still unstable.
+func TestRunConnectLoopSlowHandshakeShortSessionDoesNotResetRetries(t *testing.T) {
+	clock := time.Unix(0, 0)
+	var connectedAt atomic.Pointer[time.Time]
+	var attempts int
+	var delays []time.Duration
+
+	policy := reconnectPolicy{
+		maxRetries:  3,
+		stableAfter: time.Minute,
+		now:         func() time.Time { return clock },
+		baseDelay:   2 * time.Second,
+		maxDelay:    60 * time.Second,
+		sleep: func(_ context.Context, _ <-chan error, d time.Duration) (error, bool) {
+			delays = append(delays, d)
+			return nil, false
+		},
+	}
+
+	err := runConnectLoop(
+		context.Background(),
+		func() error {
+			attempts++
+			// 55s spent dialing/handshaking before CONNECTED fires.
+			clock = clock.Add(55 * time.Second)
+			since := clock
+			connectedAt.Store(&since)
+			// Server drops the session 5s after CONNECTED (60s total attempt, only 5s connected).
+			clock = clock.Add(5 * time.Second)
+			return nil
+		},
+		func() (time.Time, bool) {
+			if t := connectedAt.Load(); t != nil {
+				return *t, true
+			}
+			return time.Time{}, false
+		},
+		func() { connectedAt.Store(nil) },
+		make(chan error, 1),
+		policy,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "without staying connected") {
+		t.Fatalf("err = %v, want flapping-session failure", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	want := []time.Duration{2 * time.Second, 4 * time.Second}
+	if !slices.Equal(delays, want) {
+		t.Fatalf("delays = %v, want %v", delays, want)
+	}
+}
+
+func TestRunConnectLoopUnstableSessionWithError(t *testing.T) {
+	clock := time.Unix(0, 0)
+	var connectedAt atomic.Pointer[time.Time]
+	var attempts int
+	var delays []time.Duration
+	dropErr := errors.New("connection reset by peer")
+
+	policy := reconnectPolicy{
+		maxRetries:  3,
+		stableAfter: time.Minute,
+		now:         func() time.Time { return clock },
+		baseDelay:   2 * time.Second,
+		maxDelay:    60 * time.Second,
+		sleep: func(_ context.Context, _ <-chan error, d time.Duration) (error, bool) {
+			delays = append(delays, d)
+			return nil, false
+		},
+	}
+
+	err := runConnectLoop(
+		context.Background(),
+		func() error {
+			attempts++
+			since := clock
+			connectedAt.Store(&since)
+			clock = clock.Add(5 * time.Second)
+			return dropErr
+		},
+		func() (time.Time, bool) {
+			if t := connectedAt.Load(); t != nil {
+				return *t, true
+			}
+			return time.Time{}, false
+		},
+		func() { connectedAt.Store(nil) },
+		make(chan error, 1),
+		policy,
+		nil,
+	)
+	if !errors.Is(err, dropErr) || !strings.Contains(err.Error(), "3 consecutive attempts") {
+		t.Fatalf("err = %v, want 3 consecutive attempts wrapping %v", err, dropErr)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	want := []time.Duration{2 * time.Second, 4 * time.Second}
+	if !slices.Equal(delays, want) {
+		t.Fatalf("delays = %v, want %v", delays, want)
 	}
 }

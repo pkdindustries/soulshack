@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -9,20 +10,17 @@ import (
 	"github.com/alexschlessinger/pollytool/tools"
 
 	"pkdindustries/soulshack/internal/config"
+	"pkdindustries/soulshack/internal/core"
 )
 
 type loadedSpec struct {
-	names     []string
-	agentOnly bool
+	spec  string
+	names []string
 }
 
-// loadToolSpec loads a tool spec into registry, routing multi-server MCP specs
-// (path.json#servername) through LoadMCPServer and everything else through LoadToolAuto.
+// loadToolSpec loads a tool spec the same way /tools add does.
 func loadToolSpec(registry *tools.ToolRegistry, spec string) (tools.LoadResult, error) {
-	if _, serverName := tools.ParseServerSpec(spec); serverName != "" {
-		return registry.LoadMCPServer(spec)
-	}
-	return registry.LoadToolAuto(spec)
+	return core.LoadToolSpec(registry, spec)
 }
 
 func loadResultToolNames(res tools.LoadResult) []string {
@@ -75,18 +73,18 @@ func toolSpecKeys(spec string) []string {
 	return keys
 }
 
-func recordLoadedSpec(index map[string]loadedSpec, spec string, res tools.LoadResult, agentOnly bool) {
+func recordLoadedSpec(index map[string]loadedSpec, spec string, res tools.LoadResult) {
 	names := loadResultToolNames(res)
 	if len(names) == 0 {
 		return
 	}
-	entry := loadedSpec{names: names, agentOnly: agentOnly}
+	entry := loadedSpec{spec: spec, names: names}
 	keys := []string{spec}
 	if res.Type != "native" {
 		keys = toolSpecKeys(spec)
 	}
 	for _, key := range keys {
-		if existing, ok := index[key]; ok && !existing.agentOnly {
+		if _, ok := index[key]; ok {
 			continue
 		}
 		index[key] = entry
@@ -154,10 +152,41 @@ func isToolPathSpec(registry *tools.ToolRegistry, spec string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// agentKey normalizes an agent name for the per-agent registry map.
+func agentKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// agentRegistry returns the named agent's private registry, deriving it from the
+// main registry on first use. Tools loaded into it are visible to that agent only.
+func (s *SystemImpl) agentRegistry(key string) *tools.ToolRegistry {
+	if reg, ok := s.agentRegistries[key]; ok {
+		return reg
+	}
+	if s.agentRegistries == nil {
+		s.agentRegistries = make(map[string]*tools.ToolRegistry)
+	}
+	reg := s.Tools.Derive()
+	s.agentRegistries[key] = reg
+	return reg
+}
+
+// closeAgentRegistries closes every per-agent registry, returning the first error per agent.
+func (s *SystemImpl) closeAgentRegistries() []error {
+	var errs []error
+	for name, reg := range s.agentRegistries {
+		if err := reg.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close agent %q tools: %w", name, err))
+		}
+	}
+	return errs
+}
+
 // resolveAgentTools resolves any file paths in agents' tool allowlists to the
 // namespaced tool names registered by pollytool. Paths already loaded for the
-// main bot reuse those loaded tools; paths declared only on agents are loaded
-// into a derived registry that is not exposed to the main bot.
+// main bot reuse those loaded tools; paths declared only on an agent are loaded
+// into that agent's own derived registry, which neither the main bot nor any
+// other agent can see, so globs and same-named tools never cross agents.
 func (s *SystemImpl) resolveAgentTools(
 	agents []config.AgentConfig,
 	loaded map[string]loadedSpec,
@@ -168,66 +197,87 @@ func (s *SystemImpl) resolveAgentTools(
 		if len(agents[i].Tools) == 0 {
 			continue
 		}
+		type toolSource struct {
+			spec    string
+			private bool
+		}
 		resolved := make([]string, 0, len(agents[i].Tools))
-		seen := make(map[string]bool, len(agents[i].Tools))
-		appendUnique := func(items ...string) {
+		// source maps each resolved name to the spec that produced it, to catch collisions.
+		source := make(map[string]toolSource, len(agents[i].Tools))
+		recordCollision := func(name string, incoming toolSource) {
+			other, ok := source[name]
+			if !ok || other.spec == incoming.spec {
+				return
+			}
+			// A collision occurs whenever a private tool shadows another spec, regardless of order.
+			if !incoming.private && !other.private {
+				return
+			}
+			winner, replaced := incoming.spec, other.spec
+			if !incoming.private && other.private {
+				winner, replaced = other.spec, incoming.spec
+			}
+			slog.Warn("agent_tool_name_collision",
+				"agent", agents[i].Name, "tool_name", name, "tool", winner, "replaces", replaced)
+			toolErrors++
+		}
+		appendUnique := func(src toolSource, items ...string) {
 			for _, item := range items {
-				if item == "" || seen[item] {
+				if item == "" {
 					continue
 				}
-				seen[item] = true
+				if _, ok := source[item]; ok {
+					recordCollision(item, src)
+					if src.private {
+						source[item] = src
+					}
+					continue
+				}
+				source[item] = src
 				resolved = append(resolved, item)
 			}
 		}
 
-		agentKey := strings.ToLower(strings.TrimSpace(agents[i].Name))
+		key := agentKey(agents[i].Name)
+		private := make(map[string]loadedSpec)
 		for _, spec := range agents[i].Tools {
 			if entry, ok := lookupLoadedSpec(loaded, spec); ok {
-				appendUnique(entry.names...)
-				if entry.agentOnly {
-					if s.agentPrivateTools == nil {
-						s.agentPrivateTools = make(map[string]bool)
-					}
-					s.agentPrivateTools[agentKey] = true
-				}
+				appendUnique(toolSource{spec: entry.spec}, entry.names...)
+				continue
+			}
+			if entry, ok := lookupLoadedSpec(private, spec); ok {
+				appendUnique(toolSource{spec: entry.spec, private: true}, entry.names...)
 				continue
 			}
 
 			if !isToolPathSpec(s.Tools, spec) {
-				appendUnique(spec)
+				appendUnique(toolSource{spec: spec}, spec)
 				continue
 			}
 
 			if lookupFailedSpec(failed, spec) {
-				appendUnique(spec)
+				appendUnique(toolSource{spec: spec}, spec)
 				continue
 			}
 
-			if s.AgentTools == nil {
-				s.AgentTools = s.Tools.Derive()
-			}
-			res, err := loadToolSpec(s.AgentTools, spec)
+			res, err := loadToolSpec(s.agentRegistry(key), spec)
 			if err != nil {
 				slog.Warn("agent_tool_load_failed", "agent", agents[i].Name, "tool", spec, "error", err)
 				recordFailedSpec(failed, spec)
 				toolErrors++
-				appendUnique(spec)
+				appendUnique(toolSource{spec: spec}, spec)
 				continue
 			}
 
 			names := loadResultToolNames(res)
 			if len(names) == 0 {
 				slog.Warn("agent_tool_empty", "agent", agents[i].Name, "tool", spec)
-				appendUnique(spec)
+				appendUnique(toolSource{spec: spec}, spec)
 				continue
 			}
 
-			recordLoadedSpec(loaded, spec, res, true)
-			if s.agentPrivateTools == nil {
-				s.agentPrivateTools = make(map[string]bool)
-			}
-			s.agentPrivateTools[agentKey] = true
-			appendUnique(names...)
+			recordLoadedSpec(private, spec, res)
+			appendUnique(toolSource{spec: spec, private: true}, names...)
 		}
 		agents[i].Tools = resolved
 	}

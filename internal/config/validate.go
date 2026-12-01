@@ -46,6 +46,14 @@ func (c *Configuration) Validate() error {
 		}
 	}
 	if c.Server.Server != "" {
+		// "soulshack" instead of "#soulshack" is refused by the server (403) and would
+		// leave the bot connected in no channel; spaces/commas/control chars are also
+		// invalid in IRC channel names.
+		if c.Server.Channel != "" {
+			if err := ValidateChannel(c.Server.Channel); err != nil {
+				errs = append(errs, fmt.Errorf("invalid channel %q: %w", c.Server.Channel, err))
+			}
+		}
 		if strings.TrimSpace(c.Server.Nick) == "" {
 			errs = append(errs, errors.New("invalid nick: cannot be empty"))
 		} else if hasSpaceOrControl(c.Server.Nick) {
@@ -63,6 +71,19 @@ func (c *Configuration) Validate() error {
 	for _, mask := range c.Bot.Admins {
 		if err := ValidateAdminMask(mask); err != nil {
 			errs = append(errs, fmt.Errorf("invalid admin hostmask %q: %w", mask, err))
+		}
+	}
+	for _, tool := range c.Bot.Tools {
+		if strings.TrimSpace(tool) == "" {
+			errs = append(errs, errors.New("invalid tool: entries cannot be empty (check for a trailing comma or unset variable)"))
+			break
+		}
+	}
+	for _, dir := range c.Bot.ToolDirs {
+		// A blank entry would resolve to the working directory and open /tools add to all of it.
+		if strings.TrimSpace(dir) == "" {
+			errs = append(errs, errors.New("invalid tooldir: entries cannot be empty (check for a trailing comma or unset variable)"))
+			break
 		}
 	}
 	if c.Bot.SubagentTimeout < 0 || (c.Bot.Subagents && c.Bot.SubagentTimeout <= 0) {
@@ -122,6 +143,22 @@ func (c *Configuration) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// ValidateChannel checks that channel is a valid IRC channel name matching irc.IsChannel:
+// a channel prefix (#, &, +, or !) followed by at least one character and containing no
+// whitespace, commas, or control characters (including NUL, BEL, CR, LF).
+func ValidateChannel(channel string) error {
+	if channel == "" {
+		return errors.New("cannot be empty")
+	}
+	if hasSpaceOrControl(channel) || strings.ContainsRune(channel, ',') {
+		return errors.New("cannot contain whitespace, commas, or control characters")
+	}
+	if len(channel) < 2 || !strings.ContainsRune("#&+!", rune(channel[0])) {
+		return errors.New("must start with a channel prefix (#, &, +, or !) followed by a channel name")
+	}
+	return nil
 }
 
 // ValidatePort ensures port is in the valid TCP range [1, 65535].
@@ -328,17 +365,17 @@ func ValidateToolPattern(pattern string) error {
 	return nil
 }
 
-// ValidateRateLimit checks that burst and interval are non-negative and either both zero (disabled)
-// or both strictly positive.
+// ValidateRateLimit checks that burst and interval are either both zero (unset:
+// the default 4 per 2s applies; there is no way to disable the limit) or both strictly positive.
 func ValidateRateLimit(burst int, interval time.Duration) error {
 	if burst < 0 {
-		return fmt.Errorf("rate_burst must be at least 0, got %d", burst)
+		return fmt.Errorf("rate_burst must be positive (or omit both rate_burst and rate_interval for the default 4 per 2s), got %d", burst)
 	}
 	if interval < 0 {
-		return fmt.Errorf("rate_interval must be non-negative, got %s", interval)
+		return fmt.Errorf("rate_interval must be positive (or omit both rate_burst and rate_interval for the default 4 per 2s), got %s", interval)
 	}
 	if (burst == 0) != (interval == 0) {
-		return errors.New("rate_burst and rate_interval must both be positive when rate limiting is enabled")
+		return errors.New("rate_burst and rate_interval must be set together, both positive; omit both for the default 4 per 2s")
 	}
 	return nil
 }
@@ -407,9 +444,23 @@ func ValidateAgentTrigger(t AgentTriggerConfig) error {
 		}
 	}
 
+	if t.TargetSelf && event != "" && event != "join" && event != "mode" {
+		errs = append(errs, fmt.Errorf("target_self is only supported on join and mode triggers, not %q", event))
+	}
+
+	if t.Private != nil && *t.Private {
+		// join, mode and topic only ever happen in a channel.
+		if event == "join" || event == "mode" || event == "topic" {
+			errs = append(errs, fmt.Errorf("private: true can never match a %s trigger", event))
+		}
+		if len(t.Channels) > 0 {
+			errs = append(errs, errors.New("private: true can never match together with channels"))
+		}
+	}
+
 	for _, ch := range t.Channels {
-		if ch == "" || hasSpaceOrControl(ch) {
-			errs = append(errs, fmt.Errorf("invalid channel %q: must be non-empty without whitespace or control characters", ch))
+		if err := ValidateChannel(ch); err != nil {
+			errs = append(errs, fmt.Errorf("invalid channel %q: %w", ch, err))
 		}
 	}
 

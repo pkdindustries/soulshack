@@ -658,7 +658,11 @@ func (y *yamlValues) setStringSlice(canonical string, dst *[]string, set *bool, 
 		if err := v.Decode(&s); err != nil {
 			return fmt.Errorf("line %d: invalid value for %q: %w", v.Line, canonical, err)
 		}
-		*dst = []string{s}
+		// A scalar is comma-separated, as the matching CLI flag and environment
+		// variable are; YAML list syntax keeps commas inside an item. Empty
+		// entries are preserved so Validate() rejects blanks and trailing commas
+		// uniformly across CLI, env, and YAML.
+		*dst = splitCommaScalar(s)
 		*set = true
 		return nil
 	default:
@@ -886,6 +890,9 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				if err := mark("rate_burst", kNode.Line); err != nil {
 					return AgentConfig{}, err
 				}
+				if n == 0 {
+					return AgentConfig{}, fmt.Errorf("line %d: \"rate_burst\" must be positive; omit it for the default (the rate limit cannot be disabled)", kNode.Line)
+				}
 				agent.RateBurst = n
 			}
 		case "rate_interval":
@@ -897,6 +904,9 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				}
 				if err := mark("rate_interval", kNode.Line); err != nil {
 					return AgentConfig{}, err
+				}
+				if d == 0 {
+					return AgentConfig{}, fmt.Errorf("line %d: \"rate_interval\" must be positive; omit it for the default (the rate limit cannot be disabled)", kNode.Line)
 				}
 				agent.RateInterval = d
 			}
@@ -1156,8 +1166,17 @@ func decodeOptionalStringSlice(field string, v *yaml.Node) ([]string, bool, erro
 		if err := v.Decode(&s); err != nil {
 			return nil, false, fmt.Errorf("line %d: invalid value for %q: %w", v.Line, field, err)
 		}
-		return []string{s}, true, nil
+		return splitCommaScalar(s), true, nil
 	default:
 		return nil, false, fmt.Errorf("line %d: %q must be a list of strings", v.Line, field)
 	}
+}
+
+func splitCommaScalar(s string) []string {
+	parts := strings.Split(s, ",")
+	items := make([]string, len(parts))
+	for i, item := range parts {
+		items[i] = strings.TrimSpace(item)
+	}
+	return items
 }

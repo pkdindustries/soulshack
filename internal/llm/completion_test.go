@@ -12,6 +12,7 @@ import (
 	"github.com/alexschlessinger/pollytool/messages"
 
 	"pkdindustries/soulshack/internal/config"
+	"pkdindustries/soulshack/internal/core"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -195,4 +196,71 @@ func TestPollyLLM_LogsSamplingAdaptation(t *testing.T) {
 	if !strings.Contains(logs.String(), "request_adapted") || !strings.Contains(logs.String(), "min_p") {
 		t.Fatalf("expected request_adapted log for min_p, got:\n%s", logs.String())
 	}
+}
+
+func TestOllamaZeroMaxTokensUsesUnlimitedSentinel(t *testing.T) {
+	t.Run("NewCompletionRequest", func(t *testing.T) {
+		for _, tc := range []struct {
+			model     string
+			maxTokens int
+			want      int
+		}{
+			{"ollama/qwen3", 0, -1},
+			{"Ollama/Llama3", 0, -1},
+			{"ollama/qwen3", 512, 512},
+			{"openai/gpt-4o", 0, 0},
+			{"anthropic/claude-sonnet-4-5", 0, 0},
+		} {
+			cfg := mocktest.DefaultTestConfig()
+			cfg.Model.Model = tc.model
+			cfg.Model.MaxTokens = tc.maxTokens
+			req := NewCompletionRequest(cfg, nil, 0, nil)
+			if req.MaxTokens != tc.want {
+				t.Errorf("NewCompletionRequest(%q, maxTokens=%d) = %d, want %d", tc.model, tc.maxTokens, req.MaxTokens, tc.want)
+			}
+		}
+	})
+
+	t.Run("RunSubagent resolves against effective child model", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			parentModel string
+			parentMax   int
+			childModel  string
+			childMax    int
+			want        int
+		}{
+			{"openai parent -> ollama child with 0", "openai/gpt-4o", 0, "ollama/qwen3", 0, -1},
+			{"ollama parent -> openai child with 0", "ollama/qwen3", 0, "openai/gpt-4o", 0, 0},
+			{"ollama parent -> inherited ollama child with 0", "Ollama/Qwen3", 0, "", 0, -1},
+			{"ollama parent -> ollama child explicit positive", "ollama/qwen3", 0, "ollama/qwen3", 256, 256},
+			{"ollama parent positive -> inherited", "ollama/qwen3", 1024, "", 0, 1024},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := mocktest.NewMockSystem(t)
+				mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+					c.Model.Model = tc.parentModel
+					c.Model.MaxTokens = tc.parentMax
+				})
+				var gotMax int
+				model := &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+					gotMax = req.MaxTokens
+					return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+				})}
+				if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+					Task:          "work",
+					Label:         "child",
+					Model:         tc.childModel,
+					MaxTokens:     tc.childMax,
+					RestrictTools: true,
+					Config:        sys.GetConfig(),
+				}); err != nil {
+					t.Fatalf("RunSubagent failed: %v", err)
+				}
+				if gotMax != tc.want {
+					t.Fatalf("req.MaxTokens = %d, want %d", gotMax, tc.want)
+				}
+			})
+		}
+	})
 }

@@ -614,3 +614,170 @@ presencepenalty: -1.5
 		}
 	})
 }
+
+// TestMain drops inherited SOULSHACK_* variables so a developer's own bot configuration
+// (an exported API key, say) can neither change what these tests parse nor be printed
+// in their failure output.
+func TestMain(m *testing.M) {
+	for _, entry := range os.Environ() {
+		if name, _, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(strings.ToUpper(name), "SOULSHACK_") {
+			os.Unsetenv(name)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// A scalar for a list key is comma-separated like its flag and environment variable,
+// and blank/trailing-comma entries are rejected uniformly across YAML, CLI, and env.
+func TestYAMLScalarListIsCommaSeparated(t *testing.T) {
+	path := writeYAML(t, `
+tool: "irc__op, irc__kick"
+tooldir: "/srv/tools, /opt/tools"
+admins: "alice!~a@one.example, bob!~b@two.example"
+agents:
+  helper:
+    tools: "web__fetch, search__*"
+    triggers:
+      - command: "!go"
+        channels: "#general, #links"
+        from: "alice!~a@one.example, bob!~b@two.example"
+`)
+	cfg, err := parseConfigErr("--config", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Bot.Tools, []string{"irc__op", "irc__kick"}) {
+		t.Fatalf("tools = %q, want [irc__op irc__kick]", cfg.Bot.Tools)
+	}
+	if !slices.Equal(cfg.Bot.ToolDirs, []string{"/srv/tools", "/opt/tools"}) {
+		t.Fatalf("tooldirs = %q, want [/srv/tools /opt/tools]", cfg.Bot.ToolDirs)
+	}
+	if !slices.Equal(cfg.Bot.Admins, []string{"alice!~a@one.example", "bob!~b@two.example"}) {
+		t.Fatalf("admins = %q, want [alice!~a@one.example bob!~b@two.example]", cfg.Bot.Admins)
+	}
+	if len(cfg.Agents) != 1 {
+		t.Fatalf("agents = %d, want 1", len(cfg.Agents))
+	}
+	a := cfg.Agents[0]
+	if !slices.Equal(a.Tools, []string{"web__fetch", "search__*"}) {
+		t.Fatalf("agent tools = %q, want [web__fetch search__*]", a.Tools)
+	}
+	if !slices.Equal(a.Triggers[0].Channels, []string{"#general", "#links"}) {
+		t.Fatalf("trigger channels = %q, want [#general #links]", a.Triggers[0].Channels)
+	}
+	if !slices.Equal(a.Triggers[0].From, []string{"alice!~a@one.example", "bob!~b@two.example"}) {
+		t.Fatalf("trigger from = %q, want [alice!~a@one.example bob!~b@two.example]", a.Triggers[0].From)
+	}
+
+	// Trailing commas and blank entries must be rejected uniformly across YAML scalars,
+	// YAML sequences, CLI flags, and env vars.
+	badYAML := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"tool scalar trailing comma", "tool: \"irc__op, irc__kick,\"\n", "invalid tool"},
+		{"tool scalar empty", "tool: \"\"\n", "invalid tool"},
+		{"tool sequence empty entry", "tool:\n  - irc__op\n  - \"\"\n", "invalid tool"},
+		{"tooldir scalar trailing comma", "tooldir: \"/srv/tools,\"\n", "invalid tooldir"},
+		{"tooldir scalar empty", "tooldir: \"\"\n", "invalid tooldir"},
+		{"tooldir scalar whitespace", "tooldir: \" , \"\n", "invalid tooldir"},
+		{"tooldir sequence empty entry", "tooldir:\n  - \"\"\n", "invalid tooldir"},
+		{"admins scalar trailing comma", "admins: \"alice!~a@one.example,\"\n", "invalid admin hostmask"},
+		{"admins scalar empty", "admins: \"\"\n", "invalid admin hostmask"},
+		{"agent tools scalar trailing comma", "agents:\n  a:\n    tools: \"web__fetch,\"\n", "invalid tools entry"},
+		{"agent tools scalar empty", "agents:\n  a:\n    tools: \"\"\n", "invalid tools entry"},
+		{"trigger channels scalar trailing comma", "agents:\n  a:\n    triggers:\n      - command: \"!x\"\n        channels: \"#ops,\"\n", "invalid channel"},
+		{"trigger from scalar trailing comma", "agents:\n  a:\n    triggers:\n      - command: \"!x\"\n        from: \"alice!~a@one.example,\"\n", "invalid from hostmask"},
+	}
+	for _, tc := range badYAML {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeYAML(t, tc.content)
+			if _, err := parseConfigErr("--config", p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("YAML %q: err = %v, want substring %q", tc.content, err, tc.wantErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"cli tool trailing comma", []string{"--tool", "irc__op,"}, "invalid tool"},
+		{"cli tooldir trailing comma", []string{"--tooldir", "/srv/tools,"}, "invalid tooldir"},
+		{"cli admins trailing comma", []string{"--admins", "alice!~a@one.example,"}, "invalid admin hostmask"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseConfigErr(tc.args...); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("args %v: err = %v, want substring %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		envKey  string
+		envVal  string
+		wantErr string
+	}{
+		{"env tool trailing comma", "SOULSHACK_TOOL", "irc__op,", "invalid tool"},
+		{"env tooldir trailing comma", "SOULSHACK_TOOLDIR", "/srv/tools,", "invalid tooldir"},
+		{"env admins trailing comma", "SOULSHACK_ADMINS", "alice!~a@one.example,", "invalid admin hostmask"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.envKey, tc.envVal)
+			if _, err := parseConfigErr(); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s=%q: err = %v, want substring %q", tc.envKey, tc.envVal, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// The pre-rename spellings of topp keep working everywhere, as thinkingeffort's do.
+func TestTopPAcceptsOldSpelling(t *testing.T) {
+	yamlPath := writeYAML(t, "topp: 0.5\n")
+
+	// --top_p works and overrides YAML topp.
+	cfg, err := parseConfigErr("--config", yamlPath, "--top_p", "0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.TopP != 0.9 {
+		t.Fatalf("--top_p over YAML gave TopP = %v, want 0.9", cfg.Model.TopP)
+	}
+
+	// SOULSHACK_TOP_P works and overrides YAML topp.
+	t.Setenv("SOULSHACK_TOP_P", "0.8")
+	cfg, err = parseConfigErr("--config", yamlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.TopP != 0.8 {
+		t.Fatalf("SOULSHACK_TOP_P over YAML gave TopP = %v, want 0.8", cfg.Model.TopP)
+	}
+
+	// SOULSHACK_TOPP takes precedence over SOULSHACK_TOP_P.
+	t.Setenv("SOULSHACK_TOPP", "0.7")
+	cfg, err = parseConfigErr("--config", yamlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.TopP != 0.7 {
+		t.Fatalf("SOULSHACK_TOPP over SOULSHACK_TOP_P gave TopP = %v, want 0.7", cfg.Model.TopP)
+	}
+
+	// CLI --top_p takes precedence over SOULSHACK_TOPP.
+	cfg, err = parseConfigErr("--config", yamlPath, "--top_p", "0.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.TopP != 0.6 {
+		t.Fatalf("--top_p over SOULSHACK_TOPP gave TopP = %v, want 0.6", cfg.Model.TopP)
+	}
+
+	// Invalid --top_p values are rejected.
+	if _, err := parseConfigErr("--top_p", "1.5"); err == nil || !strings.Contains(err.Error(), "invalid topp") {
+		t.Fatalf("--top_p 1.5 err = %v, want invalid topp", err)
+	}
+}

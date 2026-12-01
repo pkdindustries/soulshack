@@ -5,7 +5,7 @@ This guide provides an overview of the codebase and instructions for common modi
 ## Project Structure
 
 -   **`cmd/soulshack/`**: Application entry point (`main.go`).
--   **`internal/behaviors/`**: Event-driven behaviors (URL watcher, op watcher, addressed/non-addressed chat).
+-   **`internal/behaviors/`**: Event-driven behaviors (addressed/non-addressed chat, YAML agent triggers, join greeting, nick and channel error handling).
 -   **`internal/bot/`**: Core bot runtime, system initialization, and behavior registration.
 -   **`internal/commands/`**: Implementation of IRC commands (e.g., `/help`, `/tools`).
 -   **`internal/config/`**: Configuration loading and validation.

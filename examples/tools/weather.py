@@ -4,7 +4,6 @@ import json
 import math
 import sys
 from urllib.parse import urljoin, urlparse
-import requests
 
 ALLOWED_HOST = "api.weather.gov"
 REQUEST_TIMEOUT = 15
@@ -28,6 +27,8 @@ def print_schema():
         },
         "required": ["latitude", "longitude"],
         "additionalProperties": False,
+        # soulshack sandboxes tools by default with the network blocked; this tool needs it.
+        "sandbox": {"allowNetwork": True},
     }
     print(json.dumps(schema, indent=2))
 
@@ -62,6 +63,8 @@ def is_allowed_weather_url(url):
 
 
 def safe_get(url, headers):
+    import requests
+
     current_url = url
     for _ in range(MAX_REDIRECTS + 1):
         if not is_allowed_weather_url(current_url):
@@ -83,6 +86,8 @@ def safe_get(url, headers):
 
 
 def get_current_weather(lat, lon):
+    import requests
+
     lat_val = parse_coordinate(lat, "latitude", -90.0, 90.0)
     lon_val = parse_coordinate(lon, "longitude", -180.0, 180.0)
 

@@ -33,7 +33,7 @@ var configFields = map[string]configField{
 	"prompt":             adminReadSetting(stringSetting(func(c *settings) *string { return &c.Bot.Prompt })),
 	"model":              stringSetting(func(c *settings) *string { return &c.Model.Model }),
 	"stream":             boolSetting(func(c *settings) *bool { return &c.Model.Stream }),
-	"maxtokens":          intSetting(func(c *settings) *int { return &c.Model.MaxTokens }, 1),
+	"maxtokens":          intSetting(func(c *settings) *int { return &c.Model.MaxTokens }, 0), // 0 = provider default, as at startup
 	"temperature":        floatSetting(func(c *settings) *float32 { return &c.Model.Temperature }, config.ValidateTemperature),
 	"topp":               samplingFloatSetting(func(c *settings) *float64 { return &c.Model.TopP }, config.ValidateTopP),
 	"topk":               samplingIntSetting(func(c *settings) *int { return &c.Model.TopK }, config.ValidateTopK),
@@ -266,6 +266,7 @@ func subagentsEnabled(sys core.System) bool {
 
 var configFieldAliases = map[string]string{
 	"thinkingeffort": "effort",
+	"top_p":          "topp",
 }
 
 func lookupConfigField(sys core.System, name string) (configField, bool) {

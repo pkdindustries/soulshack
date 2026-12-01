@@ -17,6 +17,11 @@ SUPPORTED_RESOURCES = (
 )
 
 
+# Under soulshack's default sandbox, cpu, disk, loadavg, and uptime work as-is, and
+# memory works on Linux (free -m is not installed on macOS). "processes" (ps is denied
+# on macOS, and Linux sees only the sandbox's own pid namespace), "docker" (no access
+# to the Docker socket), and "all" (which runs every check and exits on the first
+# failure) need the bot to run with --sandbox=false.
 def print_schema():
     schema = {
         "title": "system_resource_monitor",

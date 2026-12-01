@@ -765,3 +765,494 @@ func TestLaunchRejectsInvalidSamplingSynchronously(t *testing.T) {
 		})
 	}
 }
+
+// An agent's limits bind the agent, not one entry point: every caller gets the same Limiter.
+func TestTrackerSharesOneLimiterPerAgent(t *testing.T) {
+	tracker := NewTracker()
+	agent := config.AgentConfig{Name: "Researcher", MaxConcurrent: 1, RateBurst: 2, RateInterval: 10 * time.Minute}
+	fromTrigger := tracker.LimiterFor(agent)
+	fromSpawn := tracker.LimiterFor(config.AgentConfig{Name: " researcher "})
+	if fromTrigger != fromSpawn {
+		t.Fatal("the trigger and spawn_agent paths got different limiters for one agent")
+	}
+	if other := tracker.LimiterFor(config.AgentConfig{Name: "other"}); other == fromTrigger {
+		t.Fatal("two agents share a limiter")
+	}
+
+	now := time.Unix(1000, 0)
+	if ok, reason := fromTrigger.TryAcquire(now); !ok {
+		t.Fatalf("first run refused: %s", reason)
+	}
+	if ok, reason := fromSpawn.TryAcquire(now); ok || reason != "concurrency_limit" {
+		t.Fatalf("second concurrent run = (%v, %q), want concurrency_limit", ok, reason)
+	}
+	fromTrigger.Release()
+	if ok, reason := fromSpawn.TryAcquire(now); !ok {
+		t.Fatalf("run after release refused: %s", reason)
+	}
+	fromSpawn.Release()
+	if ok, reason := fromSpawn.TryAcquire(now); ok || reason != "rate_limit" {
+		t.Fatalf("third run in the window = (%v, %q), want rate_limit", ok, reason)
+	}
+	if got := fromTrigger.Active(); got != 0 {
+		t.Fatalf("active = %d after refusals and releases, want 0", got)
+	}
+}
+
+// Trigger-launched YAML agents carry their own limiter: they neither count against
+// nor are refused by the spawn_agent caps.
+func TestTrackerCapsIgnoreTriggeredAgents(t *testing.T) {
+	tracker := NewTracker()
+	info := core.AgentInfo{Label: "x", Conversation: "#chan", Started: time.Now()}
+	for i := range 5 {
+		if _, err := tracker.admit(info, false, 4, 2, nil); err != nil {
+			t.Fatalf("triggered run %d refused by the spawn caps: %v", i+1, err)
+		}
+	}
+	for i := range 2 {
+		if _, err := tracker.admit(info, true, 4, 2, nil); err != nil {
+			t.Fatalf("spawn %d refused although no capped run was active: %v", i+1, err)
+		}
+	}
+	if _, err := tracker.admit(info, true, 4, 2, nil); err == nil {
+		t.Fatal("third spawn in one conversation passed the per-chat cap of 2")
+	}
+	if got := len(tracker.List()); got != 7 {
+		t.Fatalf("tracker lists %d runs, want all 7 for /agents and /clear", got)
+	}
+}
+
+func TestPatternSubsumedByRejectsClassesThatCanMatchSlash(t *testing.T) {
+	for _, tc := range []struct {
+		req, allow string
+		want       bool
+	}{
+		{"web_fetch", "web_*", true},
+		{"web_f*", "web_*", true},
+		{"web_*", "*", true},
+		{"web_[^x]", "web_*", false},
+		{"web_[^x]", "*", false},
+		{"a/b", "*", false},
+		{"web_[^x]", "web_[^x]", true},
+	} {
+		if got := patternSubsumedBy(tc.req, tc.allow); got != tc.want {
+			t.Errorf("patternSubsumedBy(%q, %q) = %v, want %v", tc.req, tc.allow, got, tc.want)
+		}
+	}
+}
+
+func TestLaunchPassiveSilence(t *testing.T) {
+	t.Run("error stays silent", func(t *testing.T) {
+		_, ctx, model, tracker := newFixture(t)
+		model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			return core.SubagentResult{}, errors.New("upstream outage")
+		}
+		res, err := Launch(ctx, tracker, LaunchRequest{
+			Task:          "watch chatter",
+			Label:         "watcher",
+			RestrictTools: true,
+			Reply:         "relay",
+			Passive:       true,
+		})
+		if err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+		settled(t, res)
+		if len(ctx.AllReplies()) != 0 || len(ctx.AllActions()) != 0 {
+			t.Fatalf("passive error spoke: replies=%q actions=%q", ctx.AllReplies(), ctx.AllActions())
+		}
+	})
+
+	t.Run("timeout stays silent", func(t *testing.T) {
+		_, ctx, model, tracker := newFixture(t)
+		model.Subagent = func(runCtx context.Context, _ core.SubagentSpec) (core.SubagentResult, error) {
+			<-runCtx.Done()
+			return core.SubagentResult{}, runCtx.Err()
+		}
+		res, err := Launch(ctx, tracker, LaunchRequest{
+			Task:          "slow watch",
+			Label:         "watcher",
+			RestrictTools: true,
+			Timeout:       20 * time.Millisecond,
+			Reply:         "relay",
+			Passive:       true,
+		})
+		if err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+		settled(t, res)
+		if len(ctx.AllReplies()) != 0 || len(ctx.AllActions()) != 0 {
+			t.Fatalf("passive timeout spoke: replies=%q actions=%q", ctx.AllReplies(), ctx.AllActions())
+		}
+	})
+
+	t.Run("panic stays silent", func(t *testing.T) {
+		_, ctx, model, tracker := newFixture(t)
+		model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			panic("unexpected crash")
+		}
+		res, err := Launch(ctx, tracker, LaunchRequest{
+			Task:          "crash watch",
+			Label:         "watcher",
+			RestrictTools: true,
+			Reply:         "relay",
+			Passive:       true,
+		})
+		if err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+		settled(t, res)
+		if len(ctx.AllReplies()) != 0 || len(ctx.AllActions()) != 0 {
+			t.Fatalf("passive panic spoke: replies=%q actions=%q", ctx.AllReplies(), ctx.AllActions())
+		}
+	})
+
+	t.Run("empty relay reply stays silent", func(t *testing.T) {
+		_, ctx, model, tracker := newFixture(t)
+		seed(t, ctx)
+		model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			return core.SubagentResult{Text: "   "}, nil
+		}
+		res, err := Launch(ctx, tracker, LaunchRequest{
+			Task:          "quiet watch",
+			Label:         "watcher",
+			RestrictTools: true,
+			Reply:         "relay",
+			Passive:       true,
+		})
+		if err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+		settled(t, res)
+		if len(ctx.AllReplies()) != 0 || len(ctx.AllActions()) != 0 {
+			t.Fatalf("passive empty relay spoke: replies=%q actions=%q", ctx.AllReplies(), ctx.AllActions())
+		}
+	})
+}
+
+func TestRelayNonexistentConversationDoesNotCreateSession(t *testing.T) {
+	sys, ctx, model, tracker := newFixture(t)
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		return core.SubagentResult{Text: "verbatim answer"}, nil
+	}
+
+	res, err := Launch(ctx, tracker, LaunchRequest{
+		Task:          "answer without history",
+		Label:         "helper",
+		RestrictTools: true,
+		Reply:         "relay",
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	settled(t, res)
+
+	if replies := ctx.AllReplies(); len(replies) != 1 || replies[0] != "[helper] verbatim answer" {
+		t.Fatalf("replies = %q, want [[helper] verbatim answer]", replies)
+	}
+	if model.GetLastRequest() != nil {
+		t.Fatal("relay on nonexistent conversation unexpectedly ran LLM")
+	}
+	if keys := sys.Memory.Keys(); len(keys) != 0 {
+		t.Fatalf("relay on nonexistent conversation created sessions: %v", keys)
+	}
+}
+
+// Simulates /clear holding the conversation lease and clearing the transcript before
+// canceling active subagents: delivery must serialize through WithConversation on an
+// existing-but-empty conversation rather than bypassing the lease via InspectConversation.
+func TestRelayClearCancellationRaceStaysSilent(t *testing.T) {
+	_, ctx, model, tracker := newFixture(t)
+	seed(t, ctx)
+
+	clearCleared := make(chan struct{})
+	childFinished := make(chan struct{})
+	releaseClear := make(chan struct{})
+	clearDone := make(chan struct{})
+
+	go func() {
+		defer close(clearDone)
+		_ = core.WithConversation(ctx, "clear", func(turn *core.Turn) {
+			if err := turn.Conversation.Clear(); err != nil {
+				t.Errorf("Clear: %v", err)
+			}
+			close(clearCleared)
+			<-childFinished
+			// Give delivery a moment to reach InspectConversation / WithConversation.
+			time.Sleep(30 * time.Millisecond)
+			tracker.CancelSession(turn.GetConversationKey())
+			<-releaseClear
+		}, nil)
+	}()
+	<-clearCleared
+
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		close(childFinished)
+		return core.SubagentResult{Text: "stale report after clear"}, nil
+	}
+	res, err := Launch(ctx, tracker, LaunchRequest{
+		Task:          "in-flight work",
+		Label:         "racer",
+		RestrictTools: true,
+		Reply:         "relay",
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	close(releaseClear)
+	<-clearDone
+	settled(t, res)
+
+	if replies := ctx.AllReplies(); len(replies) != 0 {
+		t.Fatalf("canceled subagent leaked reply during /clear race: %q", replies)
+	}
+}
+
+type budgetRecordingContext struct {
+	*mocktest.MockChatContext
+	mu       sync.Mutex
+	timeouts []time.Duration
+}
+
+func (c *budgetRecordingContext) UnprivilegedBackground(timeout time.Duration) (core.ChatContextInterface, context.CancelFunc) {
+	c.mu.Lock()
+	c.timeouts = append(c.timeouts, timeout)
+	c.mu.Unlock()
+	base, cancel := c.MockChatContext.UnprivilegedBackground(timeout)
+	return &budgetRecordingChild{ChatContextInterface: base, parent: c}, cancel
+}
+
+type budgetRecordingChild struct {
+	core.ChatContextInterface
+	parent *budgetRecordingContext
+}
+
+func (c *budgetRecordingChild) UnprivilegedBackground(timeout time.Duration) (core.ChatContextInterface, context.CancelFunc) {
+	return c.parent.UnprivilegedBackground(timeout)
+}
+
+func TestDeliveryUsesLiveAPITimeout(t *testing.T) {
+	sys, base, model, tracker := newFixture(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.API.Timeout = 100 * time.Millisecond
+	})
+	ctx := &budgetRecordingContext{MockChatContext: base.WithConfig(sys.GetConfig())}
+	seed(t, base)
+
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+			c.API.Timeout = 30 * time.Second
+		})
+		return core.SubagentResult{Text: "done after timeout change"}, nil
+	}
+	model.Responses = []string{"relayed with live budget"}
+
+	res, err := Launch(ctx, tracker, LaunchRequest{
+		Task:          "long job",
+		Label:         "worker",
+		RestrictTools: true,
+		Reply:         "relay",
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	settled(t, res)
+
+	ctx.mu.Lock()
+	got := append([]time.Duration(nil), ctx.timeouts...)
+	ctx.mu.Unlock()
+	if len(got) < 2 {
+		t.Fatalf("expected at least 2 UnprivilegedBackground calls (exec + delivery), got %v", got)
+	}
+	// Last UnprivilegedBackground call is deliveryWithLifecycle: 2 * live API.Timeout (60s).
+	if deliveryBudget := got[len(got)-1]; deliveryBudget != 60*time.Second {
+		t.Fatalf("delivery budget = %s, want 60s from live API.Timeout", deliveryBudget)
+	}
+}
+
+func TestRecordChannelMemoryBoundsOversizedMessages(t *testing.T) {
+	sys, ctx, model, tracker := newFixture(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Session.MaxContext = 4000
+	})
+	sys.Memory.SetBudget(4000)
+
+	hugeTask := strings.Repeat("task-word ", 6000)
+	hugeReply := strings.Repeat("reply-word ", 6000)
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		return core.SubagentResult{Text: hugeReply}, nil
+	}
+
+	res, err := Launch(ctx, tracker, LaunchRequest{
+		Task:          hugeTask,
+		Label:         "archiver",
+		RestrictTools: true,
+		Memory:        "channel",
+		Reply:         "silent",
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	settled(t, res)
+
+	snap, err := core.InspectConversation(ctx)
+	if err != nil {
+		t.Fatalf("InspectConversation: %v", err)
+	}
+	if len(snap.Messages) != 2 {
+		t.Fatalf("recorded messages = %d, want 2", len(snap.Messages))
+	}
+	for i, orig := range []string{hugeTask, hugeReply} {
+		stored := snap.Messages[i].Content
+		if len(stored) >= len(orig) {
+			t.Errorf("message[%d] was not bounded: stored %d bytes >= original %d bytes", i, len(stored), len(orig))
+		}
+		if !strings.Contains(stored, "message stored as artifact") {
+			t.Errorf("message[%d] missing artifact receipt: %q", i, stored[max(0, len(stored)-120):])
+		}
+	}
+}
+
+func TestSpawnAgentSharesLimiterWithoutBurningTokensOnRejection(t *testing.T) {
+	sys, ctx, model, tracker := newFixture(t)
+	preset := config.AgentConfig{
+		Name:          "researcher",
+		MaxConcurrent: 1,
+		RateBurst:     1,
+		RateInterval:  10 * time.Minute,
+		Delegate:      boolPtr(true),
+		Reply:         "silent",
+	}
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Bot.SubagentMax = 4
+		c.Bot.SubagentMaxPerChat = 1
+		c.Agents = []config.AgentConfig{preset}
+	})
+	ctx = ctx.WithConfig(sys.GetConfig())
+
+	Register(sys.ToolRegistry, tracker, preset)
+	spawnTool := getSpawnTool(t, sys.ToolRegistry)
+
+	// Hold the single per-chat cap with an ad-hoc subagent so spawn_agent(agent=researcher) is rejected.
+	adHocStarted := make(chan struct{})
+	releaseAdHoc := make(chan struct{})
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		select {
+		case <-adHocStarted:
+		default:
+			close(adHocStarted)
+		}
+		<-releaseAdHoc
+		return core.SubagentResult{Text: "ok"}, nil
+	}
+	adHocRes, err := Launch(ctx, tracker, LaunchRequest{
+		Task:          "occupy cap",
+		Label:         "blocker",
+		RestrictTools: true,
+		Reply:         "silent",
+	})
+	if err != nil {
+		t.Fatalf("ad-hoc Launch: %v", err)
+	}
+	<-adHocStarted
+
+	// Two rejected spawn_agent calls must NOT leak active slots or burn researcher's single rate token.
+	for i := range 2 {
+		_, err := spawnTool.Execute(core.WithChat(ctx, ctx), map[string]any{
+			"agent": "researcher",
+			"task":  "should be cap-refused",
+		})
+		if err == nil {
+			t.Fatalf("rejected spawn %d unexpectedly succeeded", i+1)
+		}
+	}
+	limiter := tracker.LimiterFor(preset)
+	if got := limiter.Active(); got != 0 {
+		t.Fatalf("limiter.Active() = %d after rejected spawns, want 0", got)
+	}
+
+	// Free the per-chat cap: researcher must still have its rate token intact and launch cleanly.
+	close(releaseAdHoc)
+	settled(t, adHocRes)
+
+	researchStarted := make(chan struct{})
+	releaseResearch := make(chan struct{})
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		close(researchStarted)
+		<-releaseResearch
+		return core.SubagentResult{Text: "done"}, nil
+	}
+
+	if _, err := spawnTool.Execute(core.WithChat(ctx, ctx), map[string]any{
+		"agent": "researcher",
+		"task":  "real work",
+	}); err != nil {
+		t.Fatalf("spawn_agent failed after cap cleared (token was burned on prior rejections): %v", err)
+	}
+	<-researchStarted
+
+	// While running via spawn_agent, the shared limiter refuses concurrent trigger/spawn acquisition.
+	if ok, reason := limiter.TryAcquire(time.Now()); ok || reason != "concurrency_limit" {
+		t.Fatalf("shared limiter while spawn_agent active = (%v, %q), want concurrency_limit", ok, reason)
+	}
+	close(releaseResearch)
+	deadline := time.Now().Add(5 * time.Second)
+	for limiter.Active() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := limiter.Active(); got != 0 {
+		t.Fatalf("limiter.Active() = %d after spawn_agent finished, want 0", got)
+	}
+}
+
+type panickingReplyActionContext struct {
+	*mocktest.MockChatContext
+}
+
+func (c *panickingReplyActionContext) ReplyAction(string) {
+	panic("reply action boom")
+}
+
+func TestLaunchPanicDuringAnnounceCleansUpWithoutHanging(t *testing.T) {
+	sys, base, model, tracker := newFixture(t)
+	model.Subagent = func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+		return core.SubagentResult{Text: "ok"}, nil
+	}
+	limiter := NewLimiter(config.AgentConfig{Name: "p", MaxConcurrent: 1, RateBurst: 2, RateInterval: time.Minute})
+	if ok, reason := limiter.TryAcquire(time.Now()); !ok {
+		t.Fatalf("TryAcquire: %s", reason)
+	}
+
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+			}
+		}()
+		_, _ = Launch(&panickingReplyActionContext{MockChatContext: base}, tracker, LaunchRequest{
+			Task:          "announce panic",
+			Label:         "panicker",
+			RestrictTools: true,
+			Announce:      true,
+			OnFinish:      limiter.Release,
+			OnReject:      limiter.ReleaseUnused,
+		})
+	}()
+	if !panicked {
+		t.Fatal("expected panic from ReplyAction")
+	}
+
+	// Goroutine must unblock, release the limiter, forget tracker entry, and drain cleanly.
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := sys.Close(closeCtx); err != nil {
+		t.Fatalf("sys.Close hung or failed after announce panic: %v", err)
+	}
+	if got := limiter.Active(); got != 0 {
+		t.Fatalf("limiter.Active() = %d after announce panic, want 0", got)
+	}
+	if got := len(tracker.List()); got != 0 {
+		t.Fatalf("tracker still lists %d agents after announce panic", got)
+	}
+}

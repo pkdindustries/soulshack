@@ -5,7 +5,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -301,4 +304,114 @@ func TestSubagentSpecDefaultsAndOverrides(t *testing.T) {
 	if !configured.RestrictTools || configured.Temperature == nil || *configured.Temperature != 0.0 || len(configured.History) != 1 || configured.Timeout != 30*time.Second {
 		t.Fatalf("unexpected configured SubagentSpec: %+v", configured)
 	}
+}
+
+type typedToolStub struct {
+	*tools.Func
+	toolType string
+}
+
+func (s typedToolStub) GetType() string { return s.toolType }
+
+func TestLoadToolSpecRoutesMultiServerMCPSpecs(t *testing.T) {
+	reg := tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox())
+	t.Cleanup(func() { _ = reg.Close() })
+
+	// Native tools route through LoadToolAuto.
+	reg.RegisterNative("demo__ping", func() tools.Tool {
+		return &tools.Func{Name: "demo__ping", Desc: "ping"}
+	})
+	res, err := core.LoadToolSpec(reg, "demo__ping")
+	if err != nil {
+		t.Fatalf("LoadToolSpec(native) failed: %v", err)
+	}
+	if res.Type != "native" {
+		t.Fatalf("LoadToolSpec(native) Type = %q, want native", res.Type)
+	}
+
+	// Multi-server MCP specs (path.json#servername) must route through LoadMCPServer
+	// rather than LoadToolAuto (which would look for a literal file named "mcp.json#missing").
+	mcpJSON := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(mcpJSON, []byte(`{"mcpServers":{"alpha":{"command":"false"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = core.LoadToolSpec(reg, mcpJSON+"#missing")
+	if err == nil {
+		t.Fatal("expected error for unknown server name in multi-server MCP spec")
+	}
+	if strings.Contains(err.Error(), "file not found") {
+		t.Fatalf("LoadToolSpec routed #servername through LoadToolAuto instead of LoadMCPServer: %v", err)
+	}
+}
+
+func TestAddToolWithStoreRollbackRestoresNonMCPAndDropsMCP(t *testing.T) {
+	t.Run("restores replaced non-MCP tool on budget rejection", func(t *testing.T) {
+		reg := tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox())
+		t.Cleanup(func() { _ = reg.Close() })
+		store := config.NewStore(testutil.DefaultTestConfig())
+		var toolMu sync.Mutex
+
+		orig := &tools.Func{Name: "demo__tool", Desc: "v1"}
+		reg.Register(orig)
+		reg.RegisterNative("demo__tool", func() tools.Tool {
+			return &tools.Func{Name: "demo__tool", Desc: "v2"}
+		})
+
+		checks := 0
+		check := func(*config.Configuration, *tools.ToolRegistry) error {
+			checks++
+			if checks == 1 {
+				return nil // trial passes
+			}
+			return errors.New("budget shrank concurrently")
+		}
+
+		_, err := core.AddToolWithStore(&toolMu, reg, store, "demo__tool", check)
+		if !errors.Is(err, core.ErrToolBudgetRejected) {
+			t.Fatalf("AddToolWithStore err = %v, want ErrToolBudgetRejected", err)
+		}
+		got, ok := reg.Get("demo__tool")
+		if !ok {
+			t.Fatal("replaced non-MCP tool was deleted instead of restored on rollback")
+		}
+		if got != orig {
+			t.Fatalf("restored tool = %v (%s), want original v1", got, got.GetSchema().Description())
+		}
+		if slices.Contains(store.Snapshot().Bot.Tools, "demo__tool") {
+			t.Fatalf("rejected spec was recorded in Bot.Tools: %v", store.Snapshot().Bot.Tools)
+		}
+	})
+
+	t.Run("drops replaced MCP tool instead of restoring dead client", func(t *testing.T) {
+		reg := tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox())
+		t.Cleanup(func() { _ = reg.Close() })
+		store := config.NewStore(testutil.DefaultTestConfig())
+		var toolMu sync.Mutex
+
+		oldMCP := typedToolStub{
+			Func:     &tools.Func{Name: "srv__fetch", Desc: "old mcp"},
+			toolType: "mcp",
+		}
+		reg.Register(oldMCP)
+		reg.RegisterNative("srv__fetch", func() tools.Tool {
+			return &tools.Func{Name: "srv__fetch", Desc: "new native"}
+		})
+
+		checks := 0
+		check := func(*config.Configuration, *tools.ToolRegistry) error {
+			checks++
+			if checks == 1 {
+				return nil
+			}
+			return errors.New("budget shrank concurrently")
+		}
+
+		_, err := core.AddToolWithStore(&toolMu, reg, store, "srv__fetch", check)
+		if !errors.Is(err, core.ErrToolBudgetRejected) {
+			t.Fatalf("AddToolWithStore err = %v, want ErrToolBudgetRejected", err)
+		}
+		if _, exists := reg.Get("srv__fetch"); exists {
+			t.Fatal("replaced MCP tool was re-registered on rollback instead of dropped")
+		}
+	})
 }

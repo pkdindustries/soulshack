@@ -768,3 +768,113 @@ func TestScopedTurnsAndSubagentsConcurrentRegistryMutationsRaceFree(t *testing.T
 	}()
 	wg.Wait()
 }
+
+// Soulshack never installs restore_artifact on any turn (normal, withheld-tool,
+// nil-registry, or subagent), exposing only read-only artifact/transcript built-ins.
+func TestSnapshotAgentsNeverGetRestoreArtifact(t *testing.T) {
+	newRegistry := func() *tools.ToolRegistry {
+		return tools.NewToolRegistry([]tools.Tool{
+			&tools.Func{Name: "lookup", Desc: "look up", Run: func(context.Context, tools.Args) (string, error) { return "ok", nil }},
+			&tools.Func{Name: "other", Desc: "other", Run: func(context.Context, tools.Args) (string, error) { return "ok", nil }},
+		}, tools.WithUnsafeNoSandbox())
+	}
+	var offered []tools.Tool
+	client := completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+		offered = append([]tools.Tool(nil), req.Tools...)
+		return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "done", StopReason: messages.StopReasonEndTurn}
+	})
+	names := func() map[string]bool {
+		got := make(map[string]bool, len(offered))
+		for _, tool := range offered {
+			got[tool.GetName()] = true
+		}
+		return got
+	}
+
+	t.Run("normal main turn", func(t *testing.T) {
+		offered = nil
+		sys := mocktest.NewMockSystem(t)
+		sys.ToolRegistry = newRegistry()
+		sys.LLM = &PollyLLM{client: client}
+		ctx := mocktest.NewMockContext().WithSystem(sys)
+		core.WithConversation(ctx, "normal", func(turn *core.Turn) {
+			if !Drain(Complete(turn, "hi"), func(string) {}) {
+				t.Fatal("turn did not answer")
+			}
+		}, nil)
+		got := names()
+		if got[polly.BuiltinRestoreArtifact] {
+			t.Fatal("normal turn was offered restore_artifact")
+		}
+		for _, want := range []string{polly.BuiltinReadArtifact, polly.BuiltinListArtifacts, polly.BuiltinReadTranscript, "lookup", "other"} {
+			if !got[want] {
+				t.Fatalf("normal turn missing %s: %v", want, got)
+			}
+		}
+	})
+
+	t.Run("main turn with nil live registry", func(t *testing.T) {
+		offered = nil
+		sys := mocktest.NewMockSystem(t)
+		sys.ToolRegistry = nil
+		sys.LLM = &PollyLLM{client: client}
+		ctx := mocktest.NewMockContext().WithSystem(sys)
+		core.WithConversation(ctx, "nil-live", func(turn *core.Turn) {
+			if !Drain(Complete(turn, "hi"), func(string) {}) {
+				t.Fatal("turn did not answer")
+			}
+		}, nil)
+		got := names()
+		if got[polly.BuiltinRestoreArtifact] {
+			t.Fatal("nil-registry turn was offered restore_artifact")
+		}
+		for _, want := range []string{polly.BuiltinReadArtifact, polly.BuiltinListArtifacts, polly.BuiltinReadTranscript} {
+			if !got[want] {
+				t.Fatalf("nil-registry turn missing %s: %v", want, got)
+			}
+		}
+	})
+
+	t.Run("unrestricted subagent", func(t *testing.T) {
+		offered = nil
+		sys := mocktest.NewMockSystem(t)
+		conv := sys.Conversation(t, "#snapshot")
+		parent := newRegistry()
+		t.Cleanup(func() { _ = parent.Close() })
+		model := &PollyLLM{client: client}
+		if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+			Task: "work", Label: "child", Registry: parent, Config: sys.GetConfig(), Artifacts: conv.Artifacts(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := names()
+		if got[polly.BuiltinRestoreArtifact] {
+			t.Fatal("child snapshot was offered restore_artifact")
+		}
+		if !got[polly.BuiltinReadArtifact] || !got["lookup"] {
+			t.Fatalf("child lost its read-only built-ins or tools: %v", got)
+		}
+	})
+
+	t.Run("main turn with withheld tools", func(t *testing.T) {
+		offered = nil
+		sys := mocktest.NewMockSystem(t)
+		sys.ToolRegistry = newRegistry()
+		sys.LLM = &PollyLLM{client: client}
+		lookup, _ := sys.ToolRegistry.Get("lookup")
+		ctx := mocktest.NewMockContext().WithSystem(sys)
+		core.WithConversation(ctx, "withheld", func(turn *core.Turn) {
+			// Offering fewer tools than the live registry holds forces a snapshot.
+			if !Drain(completeWithOptions(turn, "hi", []tools.Tool{lookup}, turnOptions{}), func(string) {}) {
+				t.Fatal("turn did not answer")
+			}
+		}, nil)
+		got := names()
+		if got[polly.BuiltinRestoreArtifact] {
+			t.Fatal("withheld-tools snapshot was offered restore_artifact")
+		}
+		if !got[polly.BuiltinReadArtifact] || !got["lookup"] || got["other"] {
+			t.Fatalf("snapshot turn offered %v", got)
+		}
+	})
+}

@@ -270,3 +270,18 @@ printf 'openai=%s|anthropic=%s|sasl=%s|chan=%s|dummy=%s|visible=%s' \
 		})
 	}
 }
+
+func TestSandboxSetupHintIsPlatformSpecific(t *testing.T) {
+	for goos, want := range map[string]string{
+		"windows": "no sandbox backend on Windows",
+		"linux":   "/usr/bin/bwrap",
+		"darwin":  "install the platform sandbox backend",
+		"freebsd": "no sandbox backend on freebsd",
+		"openbsd": "no sandbox backend on openbsd",
+	} {
+		hint := sandboxSetupHint(goos)
+		if !strings.Contains(hint, want) || !strings.Contains(hint, "--sandbox=false") {
+			t.Errorf("sandboxSetupHint(%q) = %q, want %q and the --sandbox=false opt-out", goos, hint, want)
+		}
+	}
+}

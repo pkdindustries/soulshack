@@ -330,3 +330,41 @@ func TestClearCommand_CancelsTriggeredAgentLaunchedViaUnifiedRunner(t *testing.T
 		t.Fatalf("canceled triggered agent wrote reply: %q", replies)
 	}
 }
+
+type orderCheckingCanceler struct {
+	onCancel func(session string) int
+}
+
+func (c *orderCheckingCanceler) CancelSession(session string) int {
+	return c.onCancel(session)
+}
+
+func TestClearCommand_CancelsSubagentsBeforeClearingConversation(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	conv := sys.Conversation(t, "#test")
+	if err := conv.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "still here"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	lenAtCancel := -1
+	cmd := NewClearCommand()
+	cmd.SetSubagentCanceler(&orderCheckingCanceler{
+		onCancel: func(session string) int {
+			lenAtCancel = conv.Len()
+			return 1
+		},
+	})
+
+	ctx := mocktest.NewMockContext().WithSystem(sys).WithConversation(conv).WithAdmin(true).WithArgs("/clear")
+	cmd.ExecuteTurn(ctx.Turn())
+
+	if lenAtCancel != 1 {
+		t.Fatalf("conversation len when CancelSession ran = %d, want 1 (cancel must precede Clear)", lenAtCancel)
+	}
+	if conv.Len() != 0 {
+		t.Fatalf("conversation len after /clear = %d, want 0", conv.Len())
+	}
+	if got := ctx.LastReply(); got != "Conversation cleared (1 active agent canceled)." {
+		t.Fatalf("reply = %q", got)
+	}
+}

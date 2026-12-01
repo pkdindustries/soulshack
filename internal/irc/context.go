@@ -24,7 +24,7 @@ type ChatContext struct {
 	Sys core.System
 	// cfg is the pinned turn-level configuration snapshot captured at creation.
 	cfg *config.Configuration
-	// conversationKey is the folded channel name, or the folded source nick outside channels.
+	// conversationKey is the folded channel name, or the PM sender's identity key outside channels.
 	conversationKey string
 	// caseMapping is the server's CASEMAPPING option captured at creation.
 	caseMapping string
@@ -119,13 +119,28 @@ func NewEventChatContext(eventctx, botctx context.Context, system core.System, i
 		),
 	}
 
-	key := channel
-	if !girc.IsValidChannel(key) {
-		key = ev.Source.Name
+	if IsChannel(channel) {
+		ctx.conversationKey = FoldNick(channel, caseMapping)
+	} else {
+		ctx.conversationKey = privateConversationKey(ev, caseMapping)
 	}
-
-	ctx.conversationKey = FoldNick(key, caseMapping)
 	return ctx, cancel
+}
+
+// privateConversationKey keys a PM conversation by a stable sender identity so a later
+// holder of the same nick never opens the earlier user's private history: the folded
+// services account when the server tags the message with one (account-tag), otherwise
+// the folded nick plus ASCII-lowercased ident@host. A source carrying neither (a server
+// notice, a synthetic event) is keyed by folded nick alone.
+func privateConversationKey(ev *girc.Event, caseMapping string) string {
+	if account, ok := ev.Tags.Get("account"); ok && account != "" && account != "*" && account != "0" {
+		return "acct:" + FoldNick(account, caseMapping)
+	}
+	nick := FoldNick(ev.Source.Name, caseMapping)
+	if ev.Source.Ident != "" || ev.Source.Host != "" {
+		return "host:" + nick + "!" + strings.Map(foldASCII, ev.Source.Ident) + "@" + strings.Map(foldASCII, ev.Source.Host)
+	}
+	return nick
 }
 
 func (c *ChatContext) clone() *ChatContext {
@@ -147,6 +162,13 @@ func (c *ChatContext) Background(timeout time.Duration) (ChatContextInterface, c
 
 	cp := c.clone()
 	cp.Context = background
+	// Background work is a unit of its own, possibly starting minutes after the event that
+	// spawned it: pin the configuration as it is now, so it sees any /set made meanwhile.
+	if cp.Sys != nil {
+		if live := cp.Sys.GetConfig(); live != nil {
+			cp.cfg = live
+		}
+	}
 	if cp.logger != nil {
 		cp.logger = cp.logger.With("background", true)
 	}
@@ -171,6 +193,13 @@ func (c *ChatContext) UnprivilegedBackground(timeout time.Duration) (ChatContext
 	cp := c.clone()
 	cp.Context = background
 	cp.unprivileged = true
+	// Background work is a unit of its own, possibly starting minutes after the event that
+	// spawned it: pin the configuration as it is now, so a relay sees a /set made meanwhile.
+	if cp.Sys != nil {
+		if live := cp.Sys.GetConfig(); live != nil {
+			cp.cfg = live
+		}
+	}
 	if cp.logger != nil {
 		cp.logger = cp.logger.With("background", true)
 	}
@@ -261,7 +290,9 @@ func (c *ChatContext) JoinWithKey(channel, key string) bool {
 	if c.client == nil {
 		return false
 	}
-	c.client.Cmd.Join(channel, key)
+	// JoinKey sends "JOIN #chan key". Cmd.Join is variadic over channels and would send
+	// "JOIN #chan,key": no key supplied, and the key tried (and logged) as a channel name.
+	c.client.Cmd.JoinKey(channel, key)
 	return true
 }
 
@@ -302,7 +333,7 @@ func (c *ChatContext) GetSource() string {
 
 // GetTarget returns the originating channel for channel events or the sender nick for PMs.
 func (c *ChatContext) GetTarget() string {
-	if c.event != nil && len(c.event.Params) > 0 && girc.IsValidChannel(c.event.Params[0]) {
+	if c.event != nil && len(c.event.Params) > 0 && IsChannel(c.event.Params[0]) {
 		return c.event.Params[0]
 	}
 	if c.event != nil && c.event.Source != nil {
@@ -332,7 +363,15 @@ func (c *ChatContext) Reply(message string) {
 	if c.client == nil || c.event == nil {
 		return
 	}
-	c.client.Cmd.Reply(*c.event, message)
+	// Not girc's Cmd.Reply: it decides channel versus PM with an RFC length check and
+	// would answer a long-named channel by private message.
+	if len(c.event.Params) > 0 && IsChannel(c.event.Params[0]) {
+		c.client.Cmd.Message(c.event.Params[0], message)
+		return
+	}
+	if c.event.Source != nil && c.event.Source.Name != "" {
+		c.client.Cmd.Message(c.event.Source.Name, message)
+	}
 }
 
 // NewChunkWriter splits model output into IRC-sized messages. Sends abort only when the
@@ -369,7 +408,7 @@ func (c *ChatContext) ReplyAction(message string) {
 	if c.client == nil || c.event == nil {
 		return
 	}
-	if len(c.event.Params) > 0 && girc.IsValidChannel(c.event.Params[0]) {
+	if len(c.event.Params) > 0 && IsChannel(c.event.Params[0]) {
 		c.client.Cmd.Action(c.event.Params[0], message)
 		return
 	}

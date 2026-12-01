@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "fetch": {
+      "command": "uvx",
+      "args": ["--no-cache", "mcp-server-fetch"],
+      "sandbox": { "allowNetwork": true }
+    }
+  }
+}

@@ -240,6 +240,12 @@ func TestYAMLAgentsStrictErrors(t *testing.T) {
 		{"zero rate_limit burst", "agents:\n  foo:\n    rate_limit: '0/8s'\n", "burst must be positive"},
 		{"zero rate_limit interval", "agents:\n  foo:\n    rate_limit: '4/0s'\n", "interval must be positive"},
 		{"negative rate_limit interval", "agents:\n  foo:\n    rate_limit: '4/-5s'\n", "interval must be positive"},
+		{"explicit zero rate_burst", "agents:\n  foo:\n    rate_burst: 0\n    rate_interval: 5s\n", "rate_burst\" must be positive"},
+		{"explicit zero rate_interval int", "agents:\n  foo:\n    rate_burst: 4\n    rate_interval: 0\n", "rate_interval\" must be positive"},
+		{"explicit zero rate_interval duration", "agents:\n  foo:\n    rate_burst: 4\n    rate_interval: 0s\n", "rate_interval\" must be positive"},
+		{"explicit zero rate_burst and rate_interval", "agents:\n  foo:\n    rate_burst: 0\n    rate_interval: 0s\n", "must be positive"},
+		{"negative rate_burst", "agents:\n  foo:\n    rate_burst: -1\n    rate_interval: 5s\n", "rate_burst must be positive"},
+		{"negative rate_interval", "agents:\n  foo:\n    rate_burst: 4\n    rate_interval: -5s\n", "rate_interval must be positive"},
 		{"null in tools slice", "agents:\n  foo:\n    tools:\n      - search\n      - null\n", "cannot contain null entries"},
 		{"non-list triggers", "agents:\n  foo:\n    triggers: 'bad'\n", "must be a list"},
 		{"null entry in triggers", "agents:\n  foo:\n    triggers:\n      - null\n", "cannot contain null entries"},
@@ -635,5 +641,104 @@ agents:
 				t.Fatalf("err = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestValidateRejectsBlankToolDir(t *testing.T) {
+	for _, dirs := range [][]string{{""}, {"/srv/tools", ""}, {"  "}} {
+		cfg := parseConfig(t)
+		cfg.Bot.ToolDirs = dirs
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "tooldir") {
+			t.Errorf("Validate() with tooldir %q = %v, want a tooldir error", dirs, err)
+		}
+	}
+	cfg := parseConfig(t)
+	cfg.Bot.ToolDirs = []string{"/srv/tools"}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() rejected a normal tooldir: %v", err)
+	}
+	if _, err := parseConfigErr("--tooldir", "/srv/tools,"); err == nil || !strings.Contains(err.Error(), "tooldir") {
+		t.Errorf("CLI trailing comma tooldir err = %v, want a tooldir error", err)
+	}
+	t.Setenv("SOULSHACK_TOOLDIR", "/srv/tools,")
+	if _, err := parseConfigErr(); err == nil || !strings.Contains(err.Error(), "tooldir") {
+		t.Errorf("env trailing comma tooldir err = %v, want a tooldir error", err)
+	}
+}
+
+func TestValidateRejectsChannelWithoutPrefix(t *testing.T) {
+	cfg := parseConfig(t)
+	cfg.Server.Server = "irc.example.com"
+	cfg.Server.Port = 6667
+	cfg.Server.Nick = "bot"
+
+	badChannels := []string{
+		"soulshack",
+		"#",
+		"&",
+		" #soulshack",
+		"#soulshack ",
+		"#a b",
+		"#a,b",
+		"#a\r\nQUIT",
+		"#a\x00b",
+		"#a\x07b",
+	}
+	for _, bad := range badChannels {
+		cfg.Server.Channel = bad
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "invalid channel") {
+			t.Errorf("Validate() with Server.Channel %q = %v, want an invalid channel error", bad, err)
+		}
+		trig := config.AgentTriggerConfig{Event: "privmsg", Command: "!x", Channels: []string{bad}}
+		if err := config.ValidateAgentTrigger(trig); err == nil || !strings.Contains(err.Error(), "invalid channel") {
+			t.Errorf("ValidateAgentTrigger() with channel %q = %v, want an invalid channel error", bad, err)
+		}
+	}
+
+	for _, ok := range []string{"#soulshack", "&local", "+modeless", "!12345chan", ""} {
+		cfg.Server.Channel = ok
+		if err := cfg.Validate(); err != nil && strings.Contains(err.Error(), "invalid channel") {
+			t.Errorf("Validate() rejected channel %q: %v", ok, err)
+		}
+		if ok != "" {
+			trig := config.AgentTriggerConfig{Event: "privmsg", Command: "!x", Channels: []string{ok}}
+			if err := config.ValidateAgentTrigger(trig); err != nil {
+				t.Errorf("ValidateAgentTrigger() rejected valid channel %q: %v", ok, err)
+			}
+		}
+	}
+}
+
+func TestValidateRateLimitNegativeErrorDoesNotSuggestZero(t *testing.T) {
+	if err := config.ValidateRateLimit(-1, 5*time.Second); err == nil || strings.Contains(err.Error(), "at least 0") {
+		t.Fatalf("ValidateRateLimit(-1, 5s) = %v, want positive-only message", err)
+	}
+	if err := config.ValidateRateLimit(4, -time.Second); err == nil || strings.Contains(err.Error(), "non-negative") {
+		t.Fatalf("ValidateRateLimit(4, -1s) = %v, want positive-only message", err)
+	}
+}
+
+func TestAgentTriggerRejectsFiltersThatCannotApply(t *testing.T) {
+	yes := true
+	for name, trigger := range map[string]config.AgentTriggerConfig{
+		"target_self on topic":   {Event: "topic", TargetSelf: true},
+		"target_self on privmsg": {Event: "privmsg", Command: "!x", TargetSelf: true},
+		"private on join":        {Event: "join", Private: &yes},
+		"private on mode":        {Event: "mode", Private: &yes},
+		"private on topic":       {Event: "topic", Private: &yes},
+		"private with channels":  {Event: "privmsg", Command: "!x", Private: &yes, Channels: []string{"#a"}},
+	} {
+		if err := config.ValidateAgentTrigger(trigger); err == nil {
+			t.Errorf("%s: accepted a filter that can never apply", name)
+		}
+	}
+	for name, trigger := range map[string]config.AgentTriggerConfig{
+		"target_self on join": {Event: "join", TargetSelf: true},
+		"target_self on mode": {Event: "mode", TargetSelf: true},
+		"private privmsg":     {Event: "privmsg", Command: "!x", Private: &yes},
+	} {
+		if err := config.ValidateAgentTrigger(trigger); err != nil {
+			t.Errorf("%s: rejected a valid trigger: %v", name, err)
+		}
 	}
 }

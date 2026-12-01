@@ -159,7 +159,7 @@ func GetFlags() []cli.Flag {
 		&cli.StringFlag{Name: "model", Value: "ollama/llama3.2", Usage: "model to be used for responses", Sources: envSrc("SOULSHACK_MODEL")},
 		&cli.DurationFlag{Name: "apitimeout", Aliases: []string{"t"}, Value: time.Minute * 5, Usage: "timeout for each completion request", Sources: envSrc("SOULSHACK_APITIMEOUT")},
 		&cli.FloatFlag{Name: "temperature", Value: 0.7, Usage: "temperature for the completion", Sources: envSrc("SOULSHACK_TEMPERATURE")},
-		&cli.FloatFlag{Name: "topp", Value: 0, Usage: "nucleus sampling top_p, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_TOPP")},
+		&cli.FloatFlag{Name: "topp", Aliases: []string{"top_p"}, Value: 0, Usage: "nucleus sampling top_p, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_TOPP", "SOULSHACK_TOP_P")},
 		&cli.IntFlag{Name: "topk", Value: 0, Usage: "sample from the k likeliest tokens (0 = provider default)", Sources: envSrc("SOULSHACK_TOPK")},
 		&cli.FloatFlag{Name: "minp", Value: 0, Usage: "min-p sampling floor, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_MINP")},
 		&cli.FloatFlag{Name: "presencepenalty", Value: 0, Usage: "presence penalty, -2 to 2 (0 = provider default)", Sources: envSrc("SOULSHACK_PRESENCEPENALTY")},

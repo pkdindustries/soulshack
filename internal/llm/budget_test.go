@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	polly "github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/tools"
+	"github.com/alexschlessinger/pollytool/tools/sandbox"
 
 	"pkdindustries/soulshack/internal/config"
 	"pkdindustries/soulshack/internal/core"
@@ -407,5 +409,301 @@ func TestToolLoopAtMinContextIsCompactedIntoRoom(t *testing.T) {
 	}
 	if !compacted {
 		t.Fatalf("the loop outgrew the %d-token budget without a summary: %d model calls", budget, calls)
+	}
+}
+
+type noopSandbox struct{}
+
+func (noopSandbox) Wrap(*exec.Cmd) error { return nil }
+
+func TestContextFloorWithModelAndSandboxMatchesPolly(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	reg := tools.NewToolRegistry([]tools.Tool{
+		&tools.Func{
+			Name: "lookup",
+			Desc: strings.Repeat("looks something up. ", 20),
+			Run:  func(context.Context, tools.Args) (string, error) { return "", nil },
+		},
+	}, tools.WithSandboxFactory(func(sandbox.Config) (sandbox.Sandbox, error) {
+		return noopSandbox{}, nil
+	}, sandbox.DefaultConfig()))
+	defer reg.Close()
+
+	sbCtx := sandboxContextOf(reg)
+	if sbCtx == "" {
+		t.Fatal("expected non-empty sandbox context from sandboxed registry")
+	}
+
+	const prompt = "You are a bot. Be terse."
+	const model = "openai/gpt-4o"
+	client := completionFunc(func(context.Context, *polly.CompletionRequest) messages.ChatMessage {
+		return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+	})
+	agent := CreateAgent(client, reg, polly.AgentConfig{ArtifactStore: sys.Conversation(t, "#chan").Artifacts()})
+	defer agent.Close()
+
+	question := messages.ChatMessage{Role: messages.MessageRoleUser, Content: "hi"}
+	resp, err := agent.Run(context.Background(), &polly.CompletionRequest{
+		Model:    model,
+		Messages: []messages.ChatMessage{{Role: messages.MessageRoleSystem, Content: prompt}, question},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	charged := resp.Projection.RequestEstimatedTokens - messages.EstimateMessageTokens(question)
+	withCtx := contextFloorWith(prompt, reg.All(), true, model, sbCtx)
+	withoutCtx := contextFloor(prompt, reg.All())
+	if withCtx <= withoutCtx {
+		t.Fatalf("contextFloorWith (%d) did not exceed plain contextFloor (%d)", withCtx, withoutCtx)
+	}
+	if abs(charged-withCtx) > 8 {
+		t.Fatalf("polly charges %d with model+sandbox, contextFloorWith estimates %d", charged, withCtx)
+	}
+
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Model.Model = model
+	plainReg := tools.NewToolRegistry(reg.All())
+	defer plainReg.Close()
+	if MinContext(cfg, reg) <= MinContext(cfg, plainReg) {
+		t.Fatalf("MinContext did not grow with sandbox context: sandboxed=%d plain=%d", MinContext(cfg, reg), MinContext(cfg, plainReg))
+	}
+}
+
+func TestAgentRegistryForTrial(t *testing.T) {
+	live := tools.NewToolRegistry([]tools.Tool{
+		&tools.Func{Name: "shared", Desc: "live shared"},
+		&tools.Func{Name: "overridden", Desc: "live version"},
+	}, tools.WithUnsafeNoSandbox())
+	defer live.Close()
+
+	candidate := tools.NewToolRegistry([]tools.Tool{
+		&tools.Func{Name: "shared", Desc: "live shared"},
+		&tools.Func{Name: "overridden", Desc: "live version"},
+		&tools.Func{Name: "trial_new", Desc: strings.Repeat("trial tool schema. ", 80)},
+	}, tools.WithUnsafeNoSandbox())
+	defer candidate.Close()
+
+	priv := live.Derive()
+	defer priv.Close()
+	privOnly := &tools.Func{Name: "agent_private", Desc: strings.Repeat("private schema. ", 80)}
+	privOverride := &tools.Func{Name: "overridden", Desc: "agent private override"}
+	priv.Register(privOnly)
+	priv.Register(privOverride)
+
+	lookup := func(name string) *tools.ToolRegistry {
+		switch name {
+		case "private":
+			return priv
+		case "default":
+			return live
+		default:
+			return nil
+		}
+	}
+
+	// Fast-path passthrough cases.
+	if got := AgentRegistryForTrial(live, live, lookup); got("default") != live {
+		t.Fatal("candidate == live should pass through lookup")
+	}
+	if got := AgentRegistryForTrial(nil, candidate, lookup); got("default") != live {
+		t.Fatal("live == nil should pass through lookup")
+	}
+	if got := AgentRegistryForTrial(live, candidate, nil); got != nil {
+		t.Fatal("lookup == nil should return nil")
+	}
+
+	trialLookup := AgentRegistryForTrial(live, candidate, lookup)
+	if got := trialLookup("default"); got != candidate {
+		t.Fatal("agent using live registry should receive candidate")
+	}
+	if got := trialLookup("missing"); got != candidate {
+		t.Fatal("agent with nil lookup should receive candidate")
+	}
+
+	merged := trialLookup("private")
+	if merged == nil || merged == live || merged == candidate || merged == priv {
+		t.Fatal("private agent should receive a fresh merged registry")
+	}
+	if _, ok := merged.Get("trial_new"); !ok {
+		t.Fatal("merged registry missing candidate's trial_new tool")
+	}
+	if _, ok := merged.Get("agent_private"); !ok {
+		t.Fatal("merged registry missing agent's private tool")
+	}
+	if got, ok := merged.Get("overridden"); !ok || got != privOverride {
+		t.Fatalf("merged registry lost private override: got=%v ok=%v", got, ok)
+	}
+	if _, ok := live.Get("agent_private"); ok {
+		t.Fatal("live registry was mutated")
+	}
+
+	// MinContextFor reflects both candidate's new tool and the agent's private tool.
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Agents = []config.AgentConfig{
+		{Name: "private", Prompt: strings.Repeat("agent prompt ", 200), Tools: []string{"*"}},
+	}
+	before := MinContextFor(cfg, live, lookup)
+	after := MinContextFor(cfg, candidate, trialLookup)
+	if after <= before {
+		t.Fatalf("MinContextFor did not grow for trial tool visible to private agent: before=%d after=%d", before, after)
+	}
+}
+
+func TestRelayAndStorageBounding(t *testing.T) {
+	t.Run("CompleteWithoutTools bounds oversized relay and later turn can read_artifact", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		budget := MinContext(sys.GetConfig(), sys.GetToolRegistry()) + 2000
+		mocktest.SetConfig(t, sys, func(c *config.Configuration) { c.Session.MaxContext = budget })
+		sys.Memory.SetBudget(budget)
+		ctx := mocktest.NewMockContext().WithSystem(sys)
+
+		fullReport := "(agent:research) HEAD_MARKER " + strings.Repeat("finding line\n", 3000) + " TAIL_MARKER"
+		var relayReqMsg string
+		var readArtifactOut string
+		turnNum := 0
+		sys.LLM = &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+			if isSummaryRequest(req) {
+				return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "summary", StopReason: messages.StopReasonEndTurn}
+			}
+			turnNum++
+			switch turnNum {
+			case 1:
+				relayReqMsg = req.Messages[len(req.Messages)-1].Content
+				return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "relayed summary", StopReason: messages.StopReasonEndTurn}
+			case 2:
+				id := artifactID.FindString(relayReqMsg)
+				if id == "" {
+					t.Errorf("relay message missing artifact id: %q", relayReqMsg)
+				}
+				return messages.ChatMessage{
+					Role:       messages.MessageRoleAssistant,
+					StopReason: messages.StopReasonToolUse,
+					ToolCalls:  []messages.ChatMessageToolCall{{ID: "r1", Name: polly.BuiltinReadArtifact, Arguments: fmt.Sprintf(`{"id":%q}`, id)}},
+				}
+			default:
+				for _, m := range req.Messages {
+					if m.Role == messages.MessageRoleTool && m.ToolCallID == "r1" {
+						readArtifactOut = m.Content
+					}
+				}
+				return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "read it", StopReason: messages.StopReasonEndTurn}
+			}
+		})}
+
+		core.WithConversation(ctx, "relay", func(turn *core.Turn) {
+			if !Drain(CompleteWithoutTools(turn, fullReport), func(string) {}) {
+				t.Fatal("CompleteWithoutTools failed")
+			}
+		}, nil)
+		if !strings.Contains(relayReqMsg, "HEAD_MARKER") || !strings.Contains(relayReqMsg, "TAIL_MARKER") {
+			t.Fatalf("bounded relay lost head/tail: %q", relayReqMsg)
+		}
+		if !strings.Contains(relayReqMsg, "Only the start and end are shown here.") || strings.Contains(relayReqMsg, "read_artifact") {
+			t.Fatalf("zero-tool relay receipt should not point at read_artifact: %q", relayReqMsg)
+		}
+
+		// Subsequent normal turn has read_artifact and can open the stored relay artifact.
+		core.WithConversation(ctx, "followup", func(turn *core.Turn) {
+			if !Drain(Complete(turn, "read the full report"), func(string) {}) {
+				t.Fatal("follow-up Complete failed")
+			}
+		}, nil)
+		if !strings.Contains(readArtifactOut, "HEAD_MARKER") {
+			t.Fatalf("later turn could not read relay artifact via read_artifact: %q", readArtifactOut)
+		}
+	})
+
+	t.Run("BoundForStorage uses live main-turn floor and readable receipt", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		sys.ToolRegistry.Register(&tools.Func{
+			Name: "heavy_tool",
+			Desc: strings.Repeat("large schema description for testing floor share. ", 250),
+			Run:  func(context.Context, tools.Args) (string, error) { return "ok", nil },
+		})
+		budget := MinContext(sys.GetConfig(), sys.GetToolRegistry())
+		mocktest.SetConfig(t, sys, func(c *config.Configuration) { c.Session.MaxContext = budget })
+		sys.Memory.SetBudget(budget)
+		ctx := mocktest.NewMockContext().WithSystem(sys)
+
+		big := "START " + strings.Repeat("channel memory line\n", 1500) + " END"
+		var bounded messages.ChatMessage
+		core.WithConversation(ctx, "store", func(turn *core.Turn) {
+			bounded = BoundForStorage(turn, messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: big})
+			// At MinContext, main-turn share is messageFloorTokens (256), whereas zero-tool floor would be much larger.
+			if tokens := messages.EstimateMessageTokens(bounded); tokens > messageFloorTokens {
+				t.Fatalf("BoundForStorage message is %d tokens, exceeds main-turn floor share %d", tokens, messageFloorTokens)
+			}
+			if !strings.Contains(bounded.Content, "Use read_artifact to read it in full.") {
+				t.Fatalf("BoundForStorage receipt missing read_artifact hint: %q", bounded.Content)
+			}
+			if len(bounded.Parts) != 1 || bounded.Parts[0].Artifact == nil {
+				t.Fatalf("BoundForStorage missing artifact ref: %+v", bounded.Parts)
+			}
+			r, err := turn.Conversation.Artifacts().Open(context.Background(), bounded.Parts[0].Artifact.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if raw, _ := io.ReadAll(r); string(raw) != big {
+				t.Fatal("stored artifact bytes do not match original message")
+			}
+		}, nil)
+	})
+}
+
+func TestRunSubagentBoundsTaskForRestrictedSubagents(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	parent := tools.NewToolRegistry([]tools.Tool{
+		&tools.Func{Name: "lookup", Desc: "look up", Run: func(context.Context, tools.Args) (string, error) { return "ok", nil }},
+	}, tools.WithUnsafeNoSandbox())
+	defer parent.Close()
+
+	budget := MinContext(sys.GetConfig(), parent)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "openai/gpt-4o"
+		c.Session.MaxContext = budget
+	})
+
+	hugeTask := "TASK_HEAD " + strings.Repeat("subagent input line\n", 3000) + " TASK_TAIL"
+	for _, tc := range []struct {
+		name          string
+		tools         []string
+		restrictTools bool
+		wantReadable  bool
+	}{
+		{"zero-tool restricted subagent", nil, true, false},
+		{"allowlisted subagent", []string{"lookup"}, true, false},
+		{"unrestricted subagent", nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sentTask string
+			model := &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+				sentTask = req.Messages[len(req.Messages)-1].Content
+				return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+			})}
+			conv := sys.Conversation(t, "#sub-"+tc.name)
+			if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+				Task:          hugeTask,
+				Label:         "child",
+				Tools:         tc.tools,
+				RestrictTools: tc.restrictTools,
+				Registry:      parent,
+				Config:        sys.GetConfig(),
+				Artifacts:     conv.Artifacts(),
+			}); err != nil {
+				t.Fatalf("RunSubagent failed: %v", err)
+			}
+			if !strings.Contains(sentTask, "TASK_HEAD") || !strings.Contains(sentTask, "TASK_TAIL") {
+				t.Fatalf("bounded task lost head/tail: %q", sentTask)
+			}
+			if len(sentTask) >= len(hugeTask) {
+				t.Fatalf("task was not bounded: sent %d bytes vs %d", len(sentTask), len(hugeTask))
+			}
+			hasReadHint := strings.Contains(sentTask, "Use read_artifact")
+			if hasReadHint != tc.wantReadable {
+				t.Fatalf("task receipt read_artifact hint = %v, want %v: %q", hasReadHint, tc.wantReadable, sentTask)
+			}
+		})
 	}
 }

@@ -1,6 +1,9 @@
 package irc
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCheckAddressed(t *testing.T) {
 	tests := []struct {
@@ -199,6 +202,57 @@ func TestValidateAdminMask(t *testing.T) {
 	for _, mask := range []string{"", "*", "alex@host", "alex!user", "!user@host", "alex!@host", "alex!user@", "alex@user!host", "alex!!user@host", "alex!user@@host", "alex!user@host\n", "alex!user@bad host"} {
 		if err := ValidateAdminMask(mask); err == nil {
 			t.Errorf("accepted invalid mask %q", mask)
+		}
+	}
+}
+
+func TestFoldNickFoldsOnlyWhatTheServerFolds(t *testing.T) {
+	cases := []struct {
+		mapping, in, want string
+	}{
+		{"rfc1459", "Bob[x]\\^", "bob{x}|~"},
+		{"", "Bob[x]^", "bob{x}~"},
+		{"RFC1459", "Bob[x]", "bob{x}"},
+		{"rfc1459-strict", "Bob[x]\\^", "bob{x}|^"},
+		{"strict-rfc1459", "Bob[x]", "bob{x}"},
+		{"ascii", "Bob[x]^", "bob[x]^"},
+		// Unicode is never case-folded: ASCII servers treat these as distinct nicks.
+		{"ascii", "İan", "İan"},
+		{"ascii", "Ärger", "Ärger"},
+		// Unknown mappings fold A-Z only, so distinct nicks never merge.
+		{"iso-8859-1", "Bob[x]", "bob[x]"},
+		{"rfc8265", "Bob{x}", "bob{x}"},
+		// Non-ASCII bytes survive intact under every mapping.
+		{"rfc1459", "#Café", "#café"},
+		{"rfc1459", "#русскийканалы", "#русскийканалы"},
+	}
+	for _, tc := range cases {
+		if got := FoldNick(tc.in, tc.mapping); got != tc.want {
+			t.Errorf("FoldNick(%q, %q) = %q, want %q", tc.in, tc.mapping, got, tc.want)
+		}
+	}
+	if FoldNick("bob[x]", "iso-8859-1") == FoldNick("bob{x}", "iso-8859-1") {
+		t.Error("distinct nicks on a non-rfc1459 server share a key")
+	}
+}
+
+// Channel versus PM is decided by prefix, not by RFC 1459's 50-byte limit: servers
+// allow longer names, and a channel mistaken for a PM gets a reply to every line.
+func TestIsChannelAcceptsLongAndNonASCIINames(t *testing.T) {
+	for _, name := range []string{
+		"#" + strings.Repeat("a", 63),
+		"#" + strings.Repeat("語", 17),
+		"#русскийканалы-и-ещё-немного-длиннее",
+		"#with:colon",
+		"&local", "+modeless", "!12345chan",
+	} {
+		if !IsChannel(name) || CheckPrivate(name) {
+			t.Errorf("%q treated as a private message", name)
+		}
+	}
+	for _, name := range []string{"", "#", "nick", "#bad space", "#a,#b", "nick#chan"} {
+		if IsChannel(name) {
+			t.Errorf("%q treated as a channel", name)
 		}
 	}
 }

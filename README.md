@@ -65,7 +65,7 @@ docker build . -t soulshack:dev
       --channel '#soulshack' \
       --saslnick mybot \
       --saslpass mypassword \
-      --admins "admin!*@*" \
+      --admins "admin!~admin@trusted.host" \
       --model openai/gpt-5.1 \
       --openaikey "sk-..." \
       --maxtokens 4096 \
@@ -87,7 +87,7 @@ docker build . -t soulshack:dev
       --channel '#soulshack' \
       --saslnick mybot \
       --saslpass mypassword \
-      --admins "admin!*@*" \
+      --admins "admin!~admin@trusted.host" \
       --model openai/gpt-5.1 \
       --openaikey "sk-..." \
       --maxtokens 4096 \
@@ -171,7 +171,7 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--model` | `ollama/llama3.2` | `SOULSHACK_MODEL` | LLM model (`provider/name`) |
 | `--maxtokens` | `16384` | `SOULSHACK_MAXTOKENS` | Max tokens per response |
 | `--temperature` | `0.7` | `SOULSHACK_TEMPERATURE` | Sampling temperature (0–2) |
-| `--topp` | `0` | `SOULSHACK_TOPP` | Nucleus sampling `top_p`, 0–1 (`0` = provider default) |
+| `--topp` | `0` | `SOULSHACK_TOPP` | Nucleus sampling `top_p`, 0–1 (`0` = provider default; compat alias: `--top_p` / `SOULSHACK_TOP_P`) |
 | `--topk` | `0` | `SOULSHACK_TOPK` | Sample from the `k` likeliest tokens (`0` = provider default) |
 | `--minp` | `0` | `SOULSHACK_MINP` | Min-p sampling floor, 0–1 (`0` = provider default) |
 | `--presencepenalty` | `0` | `SOULSHACK_PRESENCEPENALTY` | Presence penalty, -2 to 2 (`0` = provider default) |
@@ -208,7 +208,7 @@ Join greetings (`--greeting`) run unprivileged with zero tools enabled (`Complet
 
 Soulshack strictly validates YAML configuration files: **unknown keys, duplicate settings, multi-document streams, and invalid values are rejected at startup** (no keys are silently ignored).
 
-Both **nested** and **flat** YAML formats are supported (you can use either style, provided no setting is specified twice).
+Both **nested** and **flat** YAML formats are supported (you can use either style, provided no setting is specified twice). List settings (`admins`, `tool`/`tools`, `tooldir`/`tooldirs`, and agent `tools`, `channels`, and `from`) accept either a YAML sequence or a comma-separated scalar; use YAML sequence syntax when an entry contains a literal comma.
 
 #### Nested YAML Format
 
@@ -293,12 +293,12 @@ Run with: `./soulshack --config config.yml`
 
 ### Conversations
 
--   One conversation per channel, or per nick in private messages (case-folded per server `CASEMAPPING`); forgotten after `--sessionduration` idle.
+-   One conversation per channel, or per sender in private messages (case-folded per server `CASEMAPPING`); forgotten after `--sessionduration` idle. A PM conversation is keyed by `acct:<account>` when the server sends a services account via `account-tag` (so history stays with the user across nick changes and cannot be inherited by someone else taking their nick), or `host:<nick>!<ident>@<host>` when not logged in to services (so a nick takeover does not inherit history, and a logged-out user whose host changes starts a fresh PM conversation).
 -   In memory (`10m` default expiry), or persisted in `--sessiondb` to survive restarts (`0` / no expiry unless `--sessionduration` is explicitly set). Rejoining a persisted conversation skips the join greeting.
 -   Stored transcripts are not trimmed: a conversation grows until it is idle past `--sessionduration` or cleared with `/clear`. With `--sessiondb` and no expiry, set a `--sessionduration` if database size matters.
 -   A changed `sessionduration` (at restart or via `/set`) applies to every stored conversation at once.
 -   Request-time compaction is controlled independently by `--maxcontext`: over 90% of `--maxcontext`, polly clears read tool results, then summarizes older exchanges. The model can reread retained transcript history with `read_transcript`.
--   Large tool output and long incoming messages are stored as artifacts (`read_artifact`); the model sees head, tail, and a receipt.
+-   Large tool output and long incoming messages are stored as artifacts (`list_artifacts`, `read_artifact`); the model sees head, tail, and a receipt. Only read-only recall built-ins (`list_artifacts`, `read_artifact`, `read_transcript`) are exposed (`restore_artifact` is omitted on all turns).
 -   `--maxcontext` below the minimum (about 2,100 tokens plus tool schemas) is refused at startup, `/set`, and `/tools add`.
 -   A turn that cannot fit even after summarizing ends with `Stopped:`.
 -   `/clear` resets the current conversation; `/set` updates settings without clearing history.
@@ -316,13 +316,15 @@ Run with: `./soulshack --config config.yml`
 | `/admins` / `/admins list` | Yes | List configured admin hostmasks |
 | `/admins add <hostmask>` | Yes | Add an admin hostmask (case-insensitive) |
 | `/admins remove <hostmask>` | Yes | Remove an admin hostmask (refuses removing the last remaining admin) |
-| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `effort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; sampling params accept `default` or `0` to clear; `thinkingeffort` is accepted as an alias for `effort`) |
+| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `effort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; sampling params accept `default` or `0` to clear; `thinkingeffort` is accepted as an alias for `effort` and `top_p` for `topp`) |
 | `/get <key>` | No | Get a config parameter (API keys are masked) |
 | `/stats` | No | Show conversation statistics (read-only snapshot) |
 | `/clear` | Yes | Clear the current conversation and cancel any active agents for it |
 | `/agents` | No | List active agents for this conversation and any configured YAML agents (registered when `--subagents` is enabled or `agents:` is configured) |
 
 Admin masks must use full `nick!user@host` format and match case-insensitively (`*` and `?` are wildcards; all other characters are literal). Runtime admin changes last until restart.
+
+> **Pin the user and host.** A mask is only as strong as its least specific part: `admin!*@*` makes an admin of anyone who changes their nick to `admin`. Use a host or services cloak your network guarantees (`*!*@user/yourname`, `yournick!~ident@your.host`). **Upgrading:** earlier releases compared masks as exact strings, so a mask containing `*` or `?` matched nobody; those masks are now live wildcards, so review existing `--admins` values before upgrading.
 
 ## Subagents & Configured Agents
 
@@ -365,6 +367,8 @@ agents:
       - command: "!research"   # prefix token; trailing text becomes the task
 ```
 
+`examples/mcp/fetch.json` starts the reference `mcp-server-fetch` MCP server through `uvx --no-cache`, which requires `uvx` to be installed; it passes `--no-cache` so `uvx` uses the sandbox's writable temp directory instead of a read-only home cache, and declares `"sandbox": {"allowNetwork": true}` because the default sandbox blocks the network.
+
 -   **Triggers**:
     -   `privmsg` (inferred when `command`, `match`, or `addressed` is set): matches `!command` prefix tokens (stripping bot nick addressing when addressed, passing trailing arguments as the task) and/or Go regular expressions (`match`).
     -   `topic`: matches channel topic changes (with optional `match` regexp).
@@ -396,11 +400,11 @@ Built-in tools are opt-in via `--tool <name>` or `/tools add <name>` (including 
 Native IRC tools (channel-moderation tools require configured `--admins`, an admin caller, and the bot opped):
 
 -   `irc__op`: Grant/revoke operator status (admin-only).
--   `irc__kick`, `irc__ban` (also unbans): User management (admin-only; rejects empty targets and overly broad wildcard-only masks).
+-   `irc__kick`, `irc__ban` (also unbans): User management (admin-only; rejects empty targets and overly broad wildcard-only masks, including nick-less forms such as `*@*`).
 -   `irc__topic`: Set channel topic (admin-only).
 -   `irc__action`: Send a `/me` action to the originating channel or PM.
 -   `irc__invite`: Invite users to channel (admin-only).
--   `irc__mode_set`, `irc__mode_query`: Manage or query channel modes (`irc__mode_set` is admin-only; `irc__mode_query` restricts PM callers from leaking channel modes).
+-   `irc__mode_set`, `irc__mode_query`: Manage or query channel modes (`irc__mode_set` is admin-only and applies the same broad-mask guard to `+b`; `irc__mode_query` restricts PM callers from leaking channel modes).
 -   `irc__names`, `irc__whois`: Channel user list and cached user info (restricted for PM callers to prevent leaking channel rosters/hostmasks).
 
 ## Security Model & Sandboxing
@@ -410,12 +414,14 @@ Soulshack ships with hardened defaults:
 1.  **Fail-Closed Admin Authorization**: If `--admins` is empty, **nobody** has admin privileges (admin commands and admin IRC tools are denied). `/admins remove` refuses to remove the final remaining admin.
 2.  **Sandboxed Tool Execution by Default**: `--sandbox` defaults to **`true`** (disable explicitly with `--sandbox=false`, `sandbox: false` in YAML, or `SOULSHACK_SANDBOX=false`). All shell scripts, the built-in `bash` tool, and MCP servers run inside a platform sandbox.
 3.  **Startup Sandbox Probing**: When `--sandbox` is enabled, soulshack verifies the platform backend exists and runs a startup probe (`sandbox.Probe`) to confirm commands can actually execute inside the sandbox; if unavailable or blocked, startup fails fast with an actionable error.
-4.  **Environment Secret Scrubbing**: After configuration is loaded at startup and before any tool `--schema` discovery or subprocess launch, soulshack scrubs all `SOULSHACK_*` environment variables (API keys, `SOULSHACK_SASLPASS`, `SOULSHACK_CHANNELKEY`, etc.) from the process environment so tool subprocesses cannot read them — whether `--sandbox` is `true` or `false`.
+4.  **Environment Secret Scrubbing**: At startup, before configuration is read, soulshack re-executes itself in place with every `SOULSHACK_*` variable (API keys, `SOULSHACK_SASLPASS`, `SOULSHACK_CHANNELKEY`, etc.) removed from the process's launch environment, handing the values to the new image over an inherited unlinked temporary file descriptor. After configuration is loaded it also unsets them in-process, so tool subprocesses neither inherit them nor can read them back from `/proc/<pid>/environ` (Linux) or `ps e` (macOS) — whether `--sandbox` is `true` or `false`. Two limits: secrets passed as **command-line flags** stay visible in the process list, so prefer `SOULSHACK_*` variables or a YAML file for keys; and Windows only gets the in-process unset.
 5.  **Unprivileged Background & Zero-Tool Passive Turns**: YAML-triggered agents and background subagent execution/delivery all run with admin privileges stripped (`UnprivilegedBackground` / `WithoutAdmin`). Subagent report relay turns (`deliver`) and `JoinBehavior` execute with zero tools (`CompleteWithoutTools`), and YAML agents default fail-closed to zero tools unless explicitly allowlisted (and `spawn_agent` with a named preset can only narrow—never widen—its tool allowlist).
 
 ### Sandbox Details
 
-**Requirements**: `sandbox-exec` on macOS, `bwrap` (bubblewrap) on Linux.
+**Requirements**: `sandbox-exec` on macOS; on Linux a root-owned, regular `/usr/bin/bwrap` (bubblewrap) — a `bwrap` elsewhere on `PATH` or a symlink is not accepted.
+
+**Platforms without a backend**: Windows has no sandbox backend, and NixOS cannot provide `/usr/bin/bwrap` as a regular root-owned file, so on both the default `--sandbox=true` stops startup. Pass `--sandbox=false` there (tools then run unsandboxed, so rely on other isolation).
 
 **Default policy** (applied to every sandboxed tool):
 
@@ -432,6 +438,7 @@ Soulshack ships with hardened defaults:
 "sandbox": { "allowNetwork": true, "writablePaths": ["/tmp/data"] }
 "sandbox": { "denyWrite": true }
 "sandbox": { "allowEnv": ["HOME", "PATH"] }
+"sandbox": { "allowNetwork": true, "passEnv": ["PERPLEXITY_API_KEY"] }
 ```
 
 Absence of the field uses the default policy above. Native IRC tools (`irc__op`, `irc__kick`, etc.) run in-process and are unaffected.

@@ -31,12 +31,8 @@ func (c *ClearCommand) Name() string    { return "/clear" }
 func (c *ClearCommand) AdminOnly() bool { return true }
 
 func (c *ClearCommand) ExecuteTurn(turn *core.Turn) {
-	if err := turn.Conversation.Clear(); err != nil {
-		turn.GetLogger().Error("conversation_clear_failed", "error", err)
-		turn.Reply("Failed to clear conversation.")
-		return
-	}
-
+	// Cancel active subagents before clearing the conversation so any finishing
+	// child observes cancellation before the transcript becomes empty.
 	canceler := c.Canceler
 	if canceler == nil && turn.GetSystem() != nil {
 		canceler, _ = turn.GetSystem().GetAgents().(SubagentCanceler)
@@ -47,6 +43,12 @@ func (c *ClearCommand) ExecuteTurn(turn *core.Turn) {
 		if canceled > 0 {
 			turn.GetLogger().Info("conversation_subagents_canceled", "conversation", turn.GetConversationKey(), "count", canceled)
 		}
+	}
+
+	if err := turn.Conversation.Clear(); err != nil {
+		turn.GetLogger().Error("conversation_clear_failed", "error", err)
+		turn.Reply("Failed to clear conversation.")
+		return
 	}
 
 	switch canceled {

@@ -1,6 +1,7 @@
 package behaviors
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -177,12 +178,141 @@ func TestChannelErrorBehavior_RetriesPrimaryChannelJoin(t *testing.T) {
 		t.Fatal("a full primary channel was never retried")
 	}
 
-	// Other channels and unrecoverable codes are not retried.
+	// Other channels are not retried.
 	b.Execute(ctx, &girc.Event{Command: girc.ERR_CHANNELISFULL, Params: []string{"soulshack", "#other"}})
-	b.Execute(ctx, &girc.Event{Command: girc.ERR_NOSUCHCHANNEL, Params: []string{"soulshack", "#primary"}})
+	b.Execute(ctx, &girc.Event{Command: girc.ERR_NOSUCHCHANNEL, Params: []string{"soulshack", "#other"}})
+	b.Execute(ctx, &girc.Event{Command: girc.ERR_UNAVAILRESOURCE, Params: []string{"soulshack", "#other"}})
 	select {
 	case channel := <-ctx.joined:
 		t.Fatalf("unexpected rejoin of %q", channel)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestChannelErrorBehavior_RetriesPrimary403And437AndCaseMapping(t *testing.T) {
+	for _, code := range []string{girc.ERR_NOSUCHCHANNEL, girc.ERR_UNAVAILRESOURCE} {
+		t.Run("rejoin_"+code, func(t *testing.T) {
+			sys := mocktest.NewMockSystem(t)
+			mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+				c.Server.Channel = "#primary"
+				c.Server.ChannelKey = ""
+			})
+			b := &ChannelErrorBehavior{RetryDelay: func(int) time.Duration { return time.Millisecond }}
+			ctx := &rejoinRecordingContext{
+				MockChatContext: mocktest.NewMockContext().WithSystem(sys).WithConfig(sys.GetConfig()),
+				joined:          make(chan string, 4),
+			}
+			b.Execute(ctx, &girc.Event{Command: code, Params: []string{"soulshack", "#primary"}})
+			select {
+			case channel := <-ctx.joined:
+				if channel != "#primary" {
+					t.Fatalf("%s rejoined %q, want #primary", code, channel)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s on primary channel was never retried", code)
+			}
+		})
+	}
+
+	t.Run("rfc1459_primary_channel_case_folding", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+			c.Server.Channel = "#Ops[1]"
+			c.Server.ChannelKey = ""
+		})
+		b := &ChannelErrorBehavior{RetryDelay: func(int) time.Duration { return time.Millisecond }}
+
+		// Under rfc1459 (default), #ops{1} folds to the same channel as #Ops[1].
+		ctxRFC := &rejoinRecordingContext{
+			MockChatContext: mocktest.NewMockContext().WithSystem(sys).WithConfig(sys.GetConfig()),
+			joined:          make(chan string, 4),
+		}
+		ctxRFC.SetServerOption("CASEMAPPING", "rfc1459")
+		b.Execute(ctxRFC, &girc.Event{Command: girc.ERR_NOSUCHCHANNEL, Params: []string{"soulshack", "#ops{1}"}})
+		select {
+		case channel := <-ctxRFC.joined:
+			if channel != "#Ops[1]" {
+				t.Fatalf("rejoined %q, want #Ops[1]", channel)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("rfc1459-folded primary channel #ops{1} did not trigger rejoin of #Ops[1]")
+		}
+
+		// Under ascii, #ops{1} is a distinct channel and must NOT trigger a rejoin.
+		ctxASCII := &rejoinRecordingContext{
+			MockChatContext: mocktest.NewMockContext().WithSystem(sys).WithConfig(sys.GetConfig()),
+			joined:          make(chan string, 4),
+		}
+		ctxASCII.SetServerOption("CASEMAPPING", "ascii")
+		b.Execute(ctxASCII, &girc.Event{Command: girc.ERR_NOSUCHCHANNEL, Params: []string{"soulshack", "#ops{1}"}})
+		select {
+		case channel := <-ctxASCII.joined:
+			t.Fatalf("ascii casemapping unexpectedly rejoined %q for #ops{1}", channel)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+
+	t.Run("registry_routes_437_nick_vs_channel", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+			c.Server.Nick = "soulshack"
+			c.Server.Channel = "#delayed"
+			c.Server.ChannelKey = ""
+		})
+		reg := NewRegistry()
+		reg.Register(&NickErrorBehavior{})
+		reg.Register(&ChannelErrorBehavior{RetryDelay: func(int) time.Duration { return time.Millisecond }})
+
+		// Channel 437 must skip NickErrorBehavior and reach ChannelErrorBehavior.
+		chanCtx := &rejoinRecordingContext{
+			MockChatContext: mocktest.NewMockContext().WithSystem(sys).WithConfig(sys.GetConfig()),
+			joined:          make(chan string, 4),
+		}
+		if !reg.Process(chanCtx, &girc.Event{Command: girc.ERR_UNAVAILRESOURCE, Params: []string{"soulshack", "#delayed"}}) {
+			t.Fatal("channel 437 was not handled by registry")
+		}
+		select {
+		case channel := <-chanCtx.joined:
+			if channel != "#delayed" {
+				t.Fatalf("channel 437 rejoined %q, want #delayed", channel)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("channel 437 through registry never scheduled rejoin")
+		}
+
+		// Nick 437 must be handled by NickErrorBehavior and not trigger a channel rejoin.
+		nickCtx := &lifecycleRecordingContext{
+			MockChatContext: mocktest.NewMockContext().WithSystem(sys).WithConfig(sys.GetConfig()),
+		}
+		if !reg.Process(nickCtx, &girc.Event{Command: girc.ERR_UNAVAILRESOURCE, Params: []string{"*", "soulshack"}}) {
+			t.Fatal("nick 437 was not handled by registry")
+		}
+		if len(nickCtx.nicks) != 1 || nickCtx.nicks[0] != "soulshack_" {
+			t.Fatalf("nick 437 fallback nicks = %v, want [soulshack_]", nickCtx.nicks)
+		}
+	})
+}
+
+// 436 and 437 refuse a nick just as 433 does; left unhandled, registration stalls.
+func TestNickErrorBehavior_HandlesCollisionAndUnavailable(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Server.Nick = "soulshack"
+	b := &NickErrorBehavior{}
+	for _, code := range []string{girc.ERR_NICKCOLLISION, girc.ERR_UNAVAILRESOURCE} {
+		if !slices.Contains(b.Events(), code) {
+			t.Fatalf("NickErrorBehavior does not subscribe to %s", code)
+		}
+		ctx := &lifecycleRecordingContext{MockChatContext: mocktest.NewMockContext().WithConfig(cfg)}
+		(&NickErrorBehavior{}).Execute(ctx, &girc.Event{Command: code, Params: []string{"*", "soulshack"}})
+		if len(ctx.nicks) != 1 || ctx.nicks[0] != "soulshack_" {
+			t.Errorf("%s: fallback nicks = %v, want [soulshack_]", code, ctx.nicks)
+		}
+	}
+
+	// 437 for a channel is about the JOIN, not the nick.
+	ctx := &lifecycleRecordingContext{MockChatContext: mocktest.NewMockContext().WithConfig(cfg)}
+	b.Execute(ctx, &girc.Event{Command: girc.ERR_UNAVAILRESOURCE, Params: []string{"soulshack", "#delayed"}})
+	if len(ctx.nicks) != 0 {
+		t.Fatalf("a channel 437 changed the nick: %v", ctx.nicks)
 	}
 }

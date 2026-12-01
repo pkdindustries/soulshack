@@ -1,7 +1,9 @@
 package irc_test
 
 import (
+	"bufio"
 	"context"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -472,5 +474,262 @@ func TestEventChatContextBackgroundOutlivesItsHandler(t *testing.T) {
 	shutdown()
 	if early.Err() == nil || late.Err() == nil {
 		t.Fatal("background work outlived the bot")
+	}
+}
+
+// A PM conversation belongs to the sender's identity, not to whoever holds the nick.
+func TestPrivateConversationKeyIncludesIdentity(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	pmWithClient := func(client *girc.Client, nick, ident, host string, tags girc.Tags) string {
+		ctx, cancel := irc.NewChatContext(context.Background(), sys, client, &girc.Event{
+			Command: girc.PRIVMSG,
+			Source:  &girc.Source{Name: nick, Ident: ident, Host: host},
+			Params:  []string{"testbot", "hello"},
+			Tags:    tags,
+		}, nil)
+		t.Cleanup(cancel)
+		return ctx.GetConversationKey()
+	}
+	pm := func(nick, ident, host string, tags girc.Tags) string {
+		return newEventContext(t, sys, &girc.Event{
+			Command: girc.PRIVMSG,
+			Source:  &girc.Source{Name: nick, Ident: ident, Host: host},
+			Params:  []string{"testbot", "hello"},
+			Tags:    tags,
+		}).GetConversationKey()
+	}
+
+	alice := pm("alice", "alice", "home.example", nil)
+	if alice != "host:alice!alice@home.example" {
+		t.Fatalf("logged-out key = %q, want %q", alice, "host:alice!alice@home.example")
+	}
+	if again := pm("Alice", "ALICE", "HOME.example", nil); again != alice {
+		t.Fatalf("same user got two keys: %q vs %q", alice, again)
+	}
+	if mallory := pm("alice", "mallory", "evil.example", nil); mallory == alice {
+		t.Fatalf("a different user holding the nick shares key %q", alice)
+	}
+
+	// Non-ASCII bytes in ident/host are preserved (ASCII-only folding, not Unicode ToLower).
+	if got := pm("alice", "İan", "K.example", nil); got != "host:alice!İan@K.example" {
+		t.Fatalf("non-ASCII host key = %q, want %q", got, "host:alice!İan@K.example")
+	}
+
+	// A services account outranks both nick and host: it follows the user across nick changes and reconnects.
+	acct := pm("alice", "alice", "home.example", girc.Tags{"account": "Alice"})
+	if acct != "acct:alice" {
+		t.Fatalf("account key = %q, want %q", acct, "acct:alice")
+	}
+	if moved := pm("alice_", "other", "mobile.example", girc.Tags{"account": "alice"}); moved != acct {
+		t.Fatalf("logged-in user after nick/host change got two keys: %q vs %q", acct, moved)
+	}
+	if acct == alice {
+		t.Fatal("logged-in and logged-out senders share a key")
+	}
+	if other := pm("alice", "alice", "home.example", girc.Tags{"account": "mallory"}); other == acct {
+		t.Fatal("different accounts share a key")
+	}
+
+	// Logged-out account tag sentinels ("", "*", "0") fall back to host keying.
+	for _, sentinel := range []string{"", "*", "0"} {
+		if got := pm("alice", "alice", "home.example", girc.Tags{"account": sentinel}); got != alice {
+			t.Errorf("account=%q produced %q, want host fallback %q", sentinel, got, alice)
+		}
+	}
+
+	// acct: and host: prefixes are disjoint even for crafted accounts/idents.
+	acctWithAt := pm("alice", "x", "y", girc.Tags{"account": "foo@bar.example"})
+	hostCrafted := pm("alice", "account:foo", "bar.example", nil)
+	if acctWithAt == hostCrafted {
+		t.Fatalf("account key %q collided with crafted host key", acctWithAt)
+	}
+
+	// Missing ident and host falls back to bare folded nick.
+	if bare := pm("Alice[1]", "", "", nil); bare != "alice{1}" {
+		t.Fatalf("bare nick fallback = %q, want %q", bare, "alice{1}")
+	}
+
+	// CASEMAPPING controls folding of both nicks and accounts (rfc1459 vs ascii).
+	if a1, a2 := pm("alice", "u", "h", girc.Tags{"account": "Alice["}), pm("alice", "u", "h", girc.Tags{"account": "alice{"}); a1 != a2 {
+		t.Fatalf("rfc1459 account folding mismatch: %q vs %q", a1, a2)
+	}
+	asciiClient, _ := startMockIRCClient(t, ":srv 005 testbot CASEMAPPING=ascii :are supported by this server")
+	if cm, ok := asciiClient.GetServerOption("CASEMAPPING"); !ok || cm != "ascii" {
+		t.Fatalf("mock client CASEMAPPING = (%q, %v), want (ascii, true)", cm, ok)
+	}
+	if n1, n2 := pmWithClient(asciiClient, "Alice[", "u", "h", nil), pmWithClient(asciiClient, "alice{", "u", "h", nil); n1 == n2 {
+		t.Fatalf("ascii server merged distinct nicks: %q", n1)
+	}
+	if a1, a2 := pmWithClient(asciiClient, "alice", "u", "h", girc.Tags{"account": "Alice["}), pmWithClient(asciiClient, "alice", "u", "h", girc.Tags{"account": "alice{"}); a1 == a2 {
+		t.Fatalf("ascii server merged distinct accounts: %q", a1)
+	}
+}
+
+// startMockIRCClient connects a girc.Client to an in-memory net.Pipe, optionally
+// delivers server lines (such as 005 ISUPPORT), and returns the client plus a
+// channel of wire lines emitted by the client.
+func startMockIRCClient(t *testing.T, serverLines ...string) (*girc.Client, <-chan string) {
+	t.Helper()
+	client := girc.New(girc.Config{
+		Server:     "mock.irc",
+		Port:       6667,
+		Nick:       "testbot",
+		User:       "bot",
+		Name:       "bot",
+		AllowFlood: true,
+	})
+	serverConn, clientConn := net.Pipe()
+	sent := make(chan string, 64)
+	ready := make(chan struct{})
+
+	go func() {
+		defer close(sent)
+		reader := bufio.NewReader(serverConn)
+		signaled := false
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if !signaled && strings.HasPrefix(line, "NICK ") {
+				signaled = true
+				if len(serverLines) > 0 {
+					go func() {
+						for _, srvLine := range serverLines {
+							_, _ = serverConn.Write([]byte(srvLine + "\r\n"))
+						}
+					}()
+				}
+				close(ready)
+			}
+			sent <- line
+		}
+	}()
+
+	connectDone := make(chan struct{})
+	go func() {
+		defer close(connectDone)
+		_ = client.MockConnect(clientConn)
+	}()
+
+	t.Cleanup(func() {
+		client.Close()
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+		<-connectDone
+	})
+
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock IRC client did not finish handshake")
+	}
+
+	if len(serverLines) > 0 {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, ok := client.GetServerOption("CASEMAPPING"); ok {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return client, sent
+}
+
+func waitForWireLine(t *testing.T, sent <-chan string, prefix string) string {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case line, ok := <-sent:
+			if !ok {
+				t.Fatalf("wire channel closed before receiving %q", prefix)
+			}
+			if strings.HasPrefix(line, prefix) {
+				return line
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for wire line starting with %q", prefix)
+		}
+	}
+}
+
+func TestChatContextJoinWithKeySendsJoinKeyOnWire(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	client, sent := startMockIRCClient(t)
+
+	ctx, cancel := irc.NewChatContext(context.Background(), sys, client, &girc.Event{Command: girc.CONNECTED}, nil)
+	defer cancel()
+
+	if !ctx.JoinWithKey("#secret", "s3cr3t") {
+		t.Fatal("JoinWithKey returned false")
+	}
+
+	got := waitForWireLine(t, sent, "JOIN ")
+	if got != "JOIN #secret s3cr3t" {
+		t.Fatalf("JoinWithKey wire line = %q, want %q", got, "JOIN #secret s3cr3t")
+	}
+}
+
+func TestChatContextReplyAndActionOnLongAndColonChannels(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	client, sent := startMockIRCClient(t)
+
+	longChan := "#" + strings.Repeat("a", 63)
+	for _, channel := range []string{longChan, "#room:sub"} {
+		ctx, cancel := irc.NewChatContext(context.Background(), sys, client, &girc.Event{
+			Command: girc.PRIVMSG,
+			Source:  &girc.Source{Name: "alice", Ident: "a", Host: "example.org"},
+			Params:  []string{channel, "testbot: hi"},
+		}, nil)
+		defer cancel()
+
+		ctx.Reply("hello channel")
+		gotReply := waitForWireLine(t, sent, "PRIVMSG ")
+		if want := "PRIVMSG " + channel + " :hello channel"; gotReply != want {
+			t.Errorf("Reply(%q) wire = %q, want %q", channel, gotReply, want)
+		}
+
+		ctx.ReplyAction("waves")
+		gotAction := waitForWireLine(t, sent, "PRIVMSG ")
+		if want := "PRIVMSG " + channel + " :\x01ACTION waves\x01"; gotAction != want {
+			t.Errorf("ReplyAction(%q) wire = %q, want %q", channel, gotAction, want)
+		}
+	}
+}
+
+func TestBackgroundAndUnprivilegedBackgroundRefreshConfig(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "initial-model"
+	})
+
+	chat := newEventContext(t, sys, &girc.Event{
+		Command: girc.PRIVMSG,
+		Source:  &girc.Source{Name: "alice"},
+		Params:  []string{"#test", "hello"},
+	})
+
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "updated-model"
+	})
+
+	// Original turn stays pinned.
+	if got := chat.GetConfig().Model.Model; got != "initial-model" {
+		t.Fatalf("original context config = %q, want initial-model", got)
+	}
+
+	bg, cancelBg := chat.Background(time.Minute)
+	defer cancelBg()
+	if got := bg.GetConfig().Model.Model; got != "updated-model" {
+		t.Fatalf("Background() config = %q, want updated-model", got)
+	}
+
+	unpriv, cancelUnpriv := chat.UnprivilegedBackground(time.Minute)
+	defer cancelUnpriv()
+	if got := unpriv.GetConfig().Model.Model; got != "updated-model" {
+		t.Fatalf("UnprivilegedBackground() config = %q, want updated-model", got)
 	}
 }

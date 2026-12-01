@@ -508,6 +508,110 @@ func TestToolsCommand_AddJailAndAllowedPaths(t *testing.T) {
 			t.Fatalf("expected unconfigured MCP config %q to be rejected", unconfiguredJSON)
 		}
 	})
+
+	// 5. MCP #servername specs are validated by their backing JSON path under --tooldir and configured specs.
+	t.Run("mcp_servername_under_tooldir_and_configured", func(t *testing.T) {
+		allowedMCP := filepath.Join(allowedDir, "servers.json")
+		if err := os.WriteFile(allowedMCP, []byte(`{"mcpServers":{"fetch":{},"other":{}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		escapeMCP := filepath.Join(allowedDir, "escape-mcp.json")
+		outsideMCP := filepath.Join(outsideDir, "outside-servers.json")
+		if err := os.WriteFile(outsideMCP, []byte(`{"mcpServers":{"fetch":{}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideMCP, escapeMCP); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := validateToolAddSpec(allowedMCP+"#fetch", sysNoConfigured.GetConfig(), sysNoConfigured.GetToolRegistry(), []string{allowedDir}); err != nil {
+			t.Fatalf("expected #servername spec inside --tooldir to pass, got: %v", err)
+		}
+		if err := validateToolAddSpec(escapeMCP+"#fetch", sysNoConfigured.GetConfig(), sysNoConfigured.GetToolRegistry(), []string{allowedDir}); err == nil {
+			t.Fatal("expected symlink-escaping #servername spec to be rejected")
+		}
+
+		// A server-pinned configured spec allows only that server, not siblings or the full file.
+		sysPinned := mocktest.NewMockSystem(t)
+		mocktest.SetConfig(t, sysPinned, func(c *config.Configuration) {
+			c.Bot.Tools = []string{outsideMCP + "#fetch"}
+		})
+		if err := validateToolAddSpec(outsideMCP+"#fetch", sysPinned.GetConfig(), sysPinned.GetToolRegistry(), nil); err != nil {
+			t.Fatalf("expected matching pinned #servername spec to pass, got: %v", err)
+		}
+		if err := validateToolAddSpec(outsideMCP+"#other", sysPinned.GetConfig(), sysPinned.GetToolRegistry(), nil); err == nil {
+			t.Fatal("expected different #servername on pinned config to be rejected")
+		}
+		if err := validateToolAddSpec(outsideMCP, sysPinned.GetConfig(), sysPinned.GetToolRegistry(), nil); err == nil {
+			t.Fatal("expected unfragmented widening of pinned #servername config to be rejected")
+		}
+	})
+
+	// 6. Blank --tooldir entries are skipped rather than resolving to the working directory.
+	t.Run("blank_tooldir_skipped", func(t *testing.T) {
+		cwdFile := filepath.Join(".", "tools.go")
+		if err := validateToolAddSpec(cwdFile, sysNoConfigured.GetConfig(), sysNoConfigured.GetToolRegistry(), []string{"", "   "}); err == nil {
+			t.Fatalf("blank allowedDirs opened current working directory to %q", cwdFile)
+		}
+	})
+}
+
+func TestToolsCommand_AddTrialBudgetChecksYAMLAgentRegistry(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	registry := sys.ToolRegistry
+	defer registry.Close()
+
+	// Create a YAML agent with a private tool + wildcard matching the main registry,
+	// so the agent's floor (not the main bot's) is the binding maxcontext constraint.
+	agentReg := registry.Derive()
+	defer agentReg.Close()
+	agentReg.Register(&tools.Func{
+		Name: "private__heavy",
+		Desc: strings.Repeat("Private agent tool schema. ", 400),
+		Run:  func(context.Context, tools.Args) (string, error) { return "ok", nil },
+	})
+	sys.AgentToolRegistry = agentReg
+
+	description := "Small lookup."
+	loadCalls := 0
+	registry.RegisterNative("example__lookup", func() tools.Tool {
+		loadCalls++
+		return lookupTool(description, "v2")
+	})
+	original := lookupTool(description, "v1")
+	registry.Register(original)
+
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Agents = []config.AgentConfig{{
+			Name:   "specialist",
+			Prompt: "You are a specialist.",
+			Tools:  []string{"*"},
+		}}
+	})
+	// Set maxcontext right at the agent's current floor (still well above main bot's floor).
+	least := llm.MinContextFor(sys.GetConfig(), registry, sys.GetAgentToolRegistry)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Session.MaxContext = least
+	})
+
+	// Grow the reloaded tool enough to bust the YAML agent's floor, while staying below
+	// what the main bot alone would fit.
+	description = strings.Repeat("Medium replacement schema. ", 120)
+
+	ctx := mocktest.NewTurnContext(t, sys, "test").
+		WithAdmin(true).
+		WithArgs("/tools", "add", "example__lookup")
+	(&ToolsCommand{}).Execute(ctx.Turn())
+
+	if !strings.HasPrefix(ctx.LastReply(), "Not added:") {
+		t.Fatalf("reply = %q, want Not added: (YAML agent floor exceeded)", ctx.LastReply())
+	}
+	if loadCalls != 1 {
+		t.Fatalf("tool factory invoked %d times, want 1 (must reject during trial load before touching live registry)", loadCalls)
+	}
+	if got, _ := registry.Get("example__lookup"); got != original {
+		t.Fatal("rejected reload did not keep the original tool instance")
+	}
 }
 
 func TestToolsCommand_RemoveProtectsBuiltinSubagentTools(t *testing.T) {

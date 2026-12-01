@@ -9,7 +9,6 @@ import (
 
 	"github.com/alexschlessinger/pollytool/schema"
 	"github.com/alexschlessinger/pollytool/tools"
-	"github.com/lrstanley/girc"
 
 	"pkdindustries/soulshack/internal/core"
 )
@@ -30,13 +29,13 @@ type targetProvider interface {
 // channel, falling back to the configured default channel for PMs or mocks without GetTarget.
 func activeChannel(ctx ChatContextInterface) string {
 	if tp, ok := ctx.(targetProvider); ok {
-		if target := tp.GetTarget(); girc.IsValidChannel(target) {
+		if target := tp.GetTarget(); IsChannel(target) {
 			return target
 		}
 	}
 	cfg := ctx.GetConfig()
 	if !ctx.IsPrivate() {
-		if key := ctx.GetConversationKey(); girc.IsValidChannel(key) {
+		if key := ctx.GetConversationKey(); IsChannel(key) {
 			if cfg != nil && cfg.Server != nil && strings.EqualFold(key, cfg.Server.Channel) {
 				return cfg.Server.Channel
 			}
@@ -161,12 +160,14 @@ func isOverlyBroadBanMask(mask string) bool {
 	if strings.ContainsAny(mask, "!@") {
 		nick, rest, hasBang := strings.Cut(mask, "!")
 		if !hasBang {
-			// host-only or malformed without '!'
-			return !hasSpecificMaskChars(mask, true)
+			// user@host without a nick: servers store it as *!user@host.
+			user, host, _ := strings.Cut(mask, "@")
+			return !hasSpecificMaskChars(strings.TrimPrefix(user, "~"), false) && !hasSpecificMaskChars(host, true)
 		}
 		user, host, hasAt := strings.Cut(rest, "@")
 		if !hasAt {
-			return !hasSpecificMaskChars(nick, false) && !hasSpecificMaskChars(rest, false)
+			// nick!user without a host: servers store it as nick!user@*.
+			return !hasSpecificMaskChars(nick, false) && !hasSpecificMaskChars(strings.TrimPrefix(rest, "~"), false)
 		}
 		if hasSpecificMaskChars(nick, false) {
 			return false
@@ -180,6 +181,84 @@ func isOverlyBroadBanMask(mask string) bool {
 		return true
 	}
 	return !hasSpecificMaskChars(mask, false)
+}
+
+// modeTakesParam reports whether a channel mode flag consumes a parameter when added or removed,
+// consulting ISUPPORT PREFIX/CHANMODES when available and falling back to standard IRC mode arities.
+func modeTakesParam(ctx ChatContextInterface, flag rune, adding bool) bool {
+	if ctx != nil {
+		if prefix, ok := ctx.GetServerOption("PREFIX"); ok {
+			if modes, _, ok := strings.Cut(strings.TrimPrefix(prefix, "("), ")"); ok && strings.ContainsRune(modes, flag) {
+				return true
+			}
+		}
+		if chanmodes, ok := ctx.GetServerOption("CHANMODES"); ok {
+			groups := strings.Split(chanmodes, ",")
+			if len(groups) > 0 && strings.ContainsRune(groups[0], flag) {
+				return true
+			}
+			if len(groups) > 1 && strings.ContainsRune(groups[1], flag) {
+				return true
+			}
+			if len(groups) > 2 && strings.ContainsRune(groups[2], flag) {
+				return adding
+			}
+			if len(groups) > 3 && strings.ContainsRune(groups[3], flag) {
+				return false
+			}
+		}
+	}
+	switch flag {
+	case 'b', 'e', 'I', 'q', 'k', 'o', 'v', 'h', 'a':
+		return true
+	case 'l', 'j', 'f', 'F', 'L':
+		return adding
+	default:
+		return false
+	}
+}
+
+// addedBanParams maps MODE flags to their positional parameters and returns only the
+// parameters that belong to an added ban (+b; a missing sign means '+').
+func addedBanParams(ctx ChatContextInterface, flags string, params []string) []string {
+	type modeChange struct {
+		flag   rune
+		adding bool
+	}
+	var paramFlags []modeChange
+	adding := true
+	for _, r := range flags {
+		switch r {
+		case '+':
+			adding = true
+		case '-':
+			adding = false
+		default:
+			if modeTakesParam(ctx, r, adding) {
+				paramFlags = append(paramFlags, modeChange{flag: r, adding: adding})
+			}
+		}
+	}
+
+	var banParams []string
+	paramIdx := 0
+	for i, mc := range paramFlags {
+		remainingNeeded := len(paramFlags) - i
+		remainingParams := len(params) - paramIdx
+		if remainingParams <= 0 {
+			break
+		}
+		// Some servers allow -k without supplying the old key; when fewer params than
+		// flags were provided, don't let -k swallow a subsequent +b parameter.
+		if mc.flag == 'k' && !mc.adding && remainingParams < remainingNeeded {
+			continue
+		}
+		if mc.flag == 'b' && mc.adding {
+			banParams = append(banParams, params[paramIdx])
+		}
+		paramIdx++
+	}
+	return banParams
 }
 
 func hasSpecificMaskChars(part string, isHost bool) bool {
@@ -456,6 +535,13 @@ func newIrcModeSetTool() tools.Tool {
 
 			modeFlags := parts[0]
 			modeParams := parts[1:]
+
+			// irc__ban's guard must not be bypassable by setting +b here instead.
+			for _, param := range addedBanParams(chatCtx, modeFlags, modeParams) {
+				if isOverlyBroadBanMask(param) {
+					return "", fmt.Errorf("ban target %q is overly broad", param)
+				}
+			}
 
 			if len(modeParams) > 0 {
 				chatCtx.SetMode(channel, modeFlags, modeParams...)

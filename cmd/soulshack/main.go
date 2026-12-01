@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,7 +16,20 @@ import (
 	"pkdindustries/soulshack/internal/config"
 )
 
+// errRestoreLaunchEnv marks failures during the second pass of hideLaunchEnv,
+// after SOULSHACK_* variables were already stripped from the launch environment.
+var errRestoreLaunchEnv = errors.New("restore launch environment")
+
 func main() {
+	// Before anything else runs: drop SOULSHACK_* secrets from the launch environment.
+	if err := hideLaunchEnv(); err != nil {
+		if errors.Is(err, errRestoreLaunchEnv) {
+			fmt.Fprintf(os.Stderr, "Error: failed to restore SOULSHACK_* configuration: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "Warning: SOULSHACK_* variables remain visible in this process's launch environment: %v\n", err)
+	}
+
 	// Create a context that cancels on SIGINT or SIGTERM
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -72,6 +86,12 @@ func hasSoulshackEnv(environ []string) bool {
 		}
 	}
 	return false
+}
+
+// isSoulshackEnvName reports whether name is a soulshack configuration variable,
+// matching bot.NewSystem's case-insensitive scrub.
+func isSoulshackEnvName(name string) bool {
+	return strings.HasPrefix(strings.ToUpper(name), "SOULSHACK_")
 }
 
 func isTerminal(f *os.File) bool {

@@ -25,6 +25,16 @@ func (t *Turn) Value(key any) any {
 	return t.ChatContextInterface.Value(key)
 }
 
+// GetTarget forwards the wrapped context's optional GetTarget (the channel or PM nick
+// exactly as the server sent it), which embedding the interface would otherwise hide.
+// It returns "" when the wrapped context has no target.
+func (t *Turn) GetTarget() string {
+	if tp, ok := t.ChatContextInterface.(interface{ GetTarget() string }); ok {
+		return tp.GetTarget()
+	}
+	return ""
+}
+
 // WithConversation runs one turn on ctx's conversation, queued behind any running turn.
 // If acquiring or opening the conversation fails (e.g., context.DeadlineExceeded,
 // context.Canceled, memory.ErrConversationBusy, or a storage error), onError (if non-nil)

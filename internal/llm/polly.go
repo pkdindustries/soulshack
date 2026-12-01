@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexschlessinger/pollytool/llm"
@@ -92,11 +93,12 @@ func (p *PollyLLM) chatCompletionStream(
 
 		var registry *tools.ToolRegistry
 		var release func()
+		live := turn.GetSystem().GetToolRegistry()
 		if opts.disableTools {
 			empty := tools.NewToolRegistry(nil)
 			registry, release = empty, func() { _ = empty.Close() }
 		} else {
-			registry, release = offeredRegistry(turn.GetSystem().GetToolRegistry(), req.Tools, opts.denied, opts.restricted)
+			registry, release = offeredRegistry(live, req.Tools, opts.denied, opts.restricted)
 		}
 		defer release()
 
@@ -109,6 +111,7 @@ func (p *PollyLLM) chatCompletionStream(
 			agentCfg.Builtins = []string{}
 		} else {
 			agentCfg.ArtifactStore = turn.Conversation.Artifacts()
+			agentCfg.Builtins = readOnlyBuiltins()
 		}
 
 		agent := CreateAgent(p.client, registry, agentCfg)
@@ -132,6 +135,12 @@ func (p *PollyLLM) chatCompletionStream(
 				loggerFor(turn).Info("agent_canceled")
 			} else {
 				loggerFor(turn).Error("agent_error", "error", runErr.Error())
+				// polly returns context errors (a turn past its apitimeout) without
+				// calling OnError; the channel is still owed its error line.
+				if !cb.reported.Load() {
+					framer.Write(formatTurnError(runErr))
+					framer.Flush()
+				}
 			}
 			return
 		}
@@ -140,11 +149,25 @@ func (p *PollyLLM) chatCompletionStream(
 		if resp.Projection.Counted {
 			tokens = resp.Projection.CountedTokens
 		}
-		previous, _ := turn.Conversation.Usage()
+		previous, hadUsage := turn.Conversation.Usage()
 		usage := memory.ContextUsage{
 			EstimatedTokens: tokens,
 			Budget:          req.MaxContextTokens,
 			Compacted:       previous.Compacted || summarized(resp.AllMessages),
+		}
+		// A zero-tool turn (relay, greeting) sends no tool schemas, so its request is
+		// smaller than a normal turn's over the same history. Letting it become the
+		// baseline would make the next normal turn cross a threshold again and repeat
+		// the warning; it only carries the sticky Compacted bit (and any new compaction
+		// notice) forward.
+		if opts.disableTools && hadUsage {
+			if usage.Compacted && !previous.Compacted {
+				checkContextUsage(turn, usage)
+			}
+			previous.Compacted = usage.Compacted
+			previous.Budget = req.MaxContextTokens
+			turn.Conversation.SetUsage(previous)
+			return
 		}
 		checkContextUsage(turn, usage)
 		turn.Conversation.SetUsage(usage)
@@ -232,6 +255,9 @@ type callbackHandler struct {
 	reasoningStart   time.Time
 	lastThinkingTime time.Time
 	toolCount        int
+	// reported is set once onError has handled the run's error, so the caller
+	// does not post a second line for it.
+	reported atomic.Bool
 }
 
 func newCallbackHandler(turn *core.Turn, framer core.ChunkWriter, cfg *config.Configuration) *callbackHandler {
@@ -373,36 +399,49 @@ func (h *callbackHandler) onToolEnd(tc messages.ChatMessageToolCall, result stri
 	)
 }
 
+func formatTurnError(err error) string {
+	// Context limits that survive compaction are reported plainly, not as faults.
+	var limit *llm.ContextLimitError
+	if errors.As(err, &limit) {
+		return fmt.Sprintf("Stopped: this needs about %d tokens of context and only %d fit", limit.EstimatedTokens, limit.Limit)
+	}
+	var overflow *llm.ContextOverflowError
+	if errors.As(err, &overflow) {
+		if overflow.Window > 0 {
+			return fmt.Sprintf("Stopped: this does not fit the model's %d-token context window", overflow.Window)
+		}
+		return "Stopped: this does not fit the model's context window"
+	}
+	return "Error: " + SanitizeError(err)
+}
+
 func (h *callbackHandler) onError(err error) {
+	h.reported.Store(true)
 	if errors.Is(err, context.Canceled) {
 		loggerFor(h.turn).Info("stream_canceled")
 		return
 	}
 	loggerFor(h.turn).Error("stream_error", "error", err.Error())
-	// Context limits that survive compaction are reported plainly, not as faults.
-	var limit *llm.ContextLimitError
-	if errors.As(err, &limit) {
-		h.framer.Write(fmt.Sprintf("Stopped: this needs about %d tokens of context and only %d fit", limit.EstimatedTokens, limit.Limit))
-		return
-	}
-	var overflow *llm.ContextOverflowError
-	if errors.As(err, &overflow) {
-		if overflow.Window > 0 {
-			h.framer.Write(fmt.Sprintf("Stopped: this does not fit the model's %d-token context window", overflow.Window))
-		} else {
-			h.framer.Write("Stopped: this does not fit the model's context window")
-		}
-		return
-	}
-	h.framer.Write("Error: " + SanitizeError(err))
+	h.framer.Write(formatTurnError(err))
 }
 
-// CreateAgent builds an agent over the caller-owned registry. Polly's builtins are installed only with an artifact store and enabled tools.
+// CreateAgent builds an agent over the caller-owned registry. Polly's read-only builtins
+// are installed only with an artifact store and enabled tools; restore_artifact is never
+// installed by default because it writes to the host filesystem.
 func CreateAgent(client llm.LLM, registry *tools.ToolRegistry, config llm.AgentConfig) *llm.Agent {
 	if config.ArtifactStore == nil || config.DisableTools {
 		config.Builtins = []string{}
+	} else if config.Builtins == nil {
+		config.Builtins = readOnlyBuiltins()
 	}
 	return llm.NewAgent(client, registry, config)
+}
+
+// readOnlyBuiltins lists the polly built-ins soulshack installs when artifacts are enabled.
+// restore_artifact writes to the host filesystem, so soulshack omits it on every turn
+// (main turns, restricted/withheld snapshots, subagents, and nil-registry turns).
+func readOnlyBuiltins() []string {
+	return []string{llm.BuiltinListArtifacts, llm.BuiltinReadArtifact, llm.BuiltinReadTranscript}
 }
 
 // offeredRegistry narrows registry to the offered tools, since the agent runs by registry, not request.

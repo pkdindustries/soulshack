@@ -2,10 +2,10 @@ package llm
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"strings"
 
-	"github.com/alexschlessinger/pollytool/artifacts"
 	"github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/subagent"
@@ -53,6 +53,18 @@ func checkContextUsage(turn *core.Turn, usage memory.ContextUsage) {
 	}
 }
 
+func isOllamaModel(model string) bool {
+	provider, _, ok := strings.Cut(model, "/")
+	return ok && strings.EqualFold(provider, "ollama")
+}
+
+func effectiveMaxTokens(model string, maxTokens int) int {
+	if maxTokens == 0 && isOllamaModel(model) {
+		return -1
+	}
+	return maxTokens
+}
+
 func NewCompletionRequest(config *config.Configuration, history []messages.ChatMessage, budget int, tools []tools.Tool) *CompletionRequest {
 	// Parse thinking effort - validated at config load time
 	thinkingEffort, _ := llm.ParseThinkingEffort(config.Model.ThinkingEffort)
@@ -61,7 +73,7 @@ func NewCompletionRequest(config *config.Configuration, history []messages.ChatM
 		// BaseURL is set per provider at dispatch.
 		Timeout:   config.API.Timeout,
 		Model:     config.Model.Model,
-		MaxTokens: config.Model.MaxTokens,
+		MaxTokens: effectiveMaxTokens(config.Model.Model, config.Model.MaxTokens),
 		Messages:  history,
 		// Polly compacts the request, not the stored transcript, to this.
 		MaxContextTokens: budget,
@@ -157,6 +169,13 @@ func filterAllowedTools(registry *tools.ToolRegistry, allowPatterns []string) []
 // offers no tools. Some providers refuse tool_use/tool_result blocks when the request defines
 // no tools, and a zero-tool turn (relay, join, tool-less child) usually follows history
 // that has them. Only the request is rewritten; the stored transcript keeps the originals.
+// zeroToolView is history as a zero-tool turn sends it. Polly's compaction projection
+// runs first, on the real tool messages, because persisted clear markers are located by
+// tool call ID: flattening first would detach them and resend every cleared result in full.
+func zeroToolView(history []messages.ChatMessage) []messages.ChatMessage {
+	return withoutToolBlocks(llm.RequestView(history, nil))
+}
+
 func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
 	flattened := false
 	for _, msg := range msgs {
@@ -177,10 +196,16 @@ func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
 			if name == "" {
 				name = "tool"
 			}
+			// Marked synthetic so polly never counts a flattened result as a real user turn.
+			meta := maps.Clone(msg.Metadata)
+			if meta == nil {
+				meta = make(map[string]any, 1)
+			}
+			meta[messages.MetadataKeyAgentSynthetic] = true
 			flat := messages.ChatMessage{
 				Role:     messages.MessageRoleUser,
 				Content:  fmt.Sprintf("[%s result] %s", name, msg.GetContent()),
-				Metadata: msg.Metadata,
+				Metadata: meta,
 			}
 			for _, part := range msg.Parts {
 				if part.Type != "text" {
@@ -190,6 +215,7 @@ func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
 			out = append(out, flat)
 		case len(msg.ToolCalls) > 0:
 			flat := msg
+			flat.FlattenAssistantText()
 			var calls []string
 			for _, tc := range msg.ToolCalls {
 				calls = append(calls, fmt.Sprintf("[called %s %s]", tc.Name, truncatePreview(tc.Arguments, 200)))
@@ -203,7 +229,6 @@ func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
 				note = text + "\n" + note
 			}
 			flat.Content = note
-			flat.TextBlocks = nil
 			var parts []messages.ContentPart
 			for _, part := range msg.Parts {
 				if part.Type != "text" {
@@ -217,6 +242,36 @@ func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
 		}
 	}
 	return out
+}
+
+// BoundForStorage bounds a message appended to turn's conversation outside a completion
+// (an agent's report recorded as channel memory) against the channel's live main-turn
+// floor: over its share, it is stored as an artifact and cut to head and tail.
+func BoundForStorage(turn *core.Turn, msg messages.ChatMessage) messages.ChatMessage {
+	cfg := turn.GetConfig()
+	prompt, model := "", ""
+	if cfg != nil {
+		if cfg.Bot != nil {
+			prompt = cfg.Bot.Prompt
+		}
+		if cfg.Model != nil {
+			model = cfg.Model.Model
+		}
+	}
+	live := turn.GetSystem().GetToolRegistry()
+	var offered []tools.Tool
+	if live != nil {
+		offered = live.All()
+	}
+	budget := turn.GetSystem().GetMemory().Budget()
+	share := messageShare(budget, contextFloorWith(prompt, offered, true, model, sandboxContextOf(live)))
+	store := turn.Conversation.Artifacts()
+	bounded, err := boundMessageFor(turn, store, msg, share, store != nil)
+	if err != nil {
+		loggerFor(turn).Error("message_bound_failed", "error", err)
+		return msg
+	}
+	return bounded
 }
 
 // Drain replies with every chunk and reports whether the run succeeded with a nonempty reply.
@@ -238,16 +293,30 @@ func completeWithOptions(turn *core.Turn, msg string, offeredTools []tools.Tool,
 	}
 	includeBuiltins := !opts.disableTools && !opts.disableBuiltins
 
-	budget := turn.GetSystem().GetMemory().Budget()
-	share := messageShare(budget, contextFloorFor(cfg.Bot.Prompt, offeredTools, includeBuiltins))
-	var store artifacts.Store
-	if includeBuiltins {
-		store = turn.Conversation.Artifacts()
+	prompt, model := "", ""
+	if cfg != nil {
+		if cfg.Bot != nil {
+			prompt = cfg.Bot.Prompt
+		}
+		if cfg.Model != nil {
+			model = cfg.Model.Model
+		}
 	}
-	cmsg, err := boundMessage(turn, store, messages.ChatMessage{
+
+	budget := turn.GetSystem().GetMemory().Budget()
+	// Unrestricted tool turns run on the live registry and so carry its sandbox context;
+	// zero-tool and restricted snapshot turns carry none.
+	sandboxContext := ""
+	if !opts.disableTools && !opts.restricted && len(opts.denied) == 0 {
+		sandboxContext = sandboxContextOf(turn.GetSystem().GetToolRegistry())
+	}
+	share := messageShare(budget, contextFloorWith(prompt, offeredTools, includeBuiltins, model, sandboxContext))
+	// Every turn bounds its incoming message, zero-tool turns included: a relayed child
+	// report is the largest message a conversation ever receives.
+	cmsg, err := boundMessageFor(turn, turn.Conversation.Artifacts(), messages.ChatMessage{
 		Role:    messages.MessageRoleUser,
 		Content: msg,
-	}, share)
+	}, share, includeBuiltins)
 	if err != nil {
 		// Send it unbounded; it may still fit.
 		loggerFor(turn).Error("message_bound_failed", "error", err)
@@ -259,11 +328,11 @@ func completeWithOptions(turn *core.Turn, msg string, offeredTools []tools.Tool,
 
 	// Prompt is rebuilt per request, not stored, so /set prompt applies at once.
 	request := make([]messages.ChatMessage, 0, len(history)+2)
-	if prompt := strings.TrimSpace(cfg.Bot.Prompt); prompt != "" {
-		request = append(request, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
+	if trimmed := strings.TrimSpace(prompt); trimmed != "" {
+		request = append(request, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: trimmed})
 	}
 	if opts.disableTools {
-		history = withoutToolBlocks(history)
+		history = zeroToolView(history)
 	}
 	request = append(request, history...)
 	request = append(request, cmsg)

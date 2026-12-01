@@ -3,11 +3,21 @@
 import json
 import os
 import sys
-import requests
+from urllib.parse import urlsplit
 
-# Hacker News JSON feed (override via DOCUMENT_URL if desired)
-DOCUMENT_URL = "https://hnrss.org/frontpage.jsonfeed?points=150&count=3"
+# Hacker News JSON feed; set DOCUMENT_URL to read a different JSON feed.
+DEFAULT_DOCUMENT_URL = "https://hnrss.org/frontpage.jsonfeed?points=150&count=3"
+DOCUMENT_URL = os.environ.get("DOCUMENT_URL", "").strip() or DEFAULT_DOCUMENT_URL
 REQUEST_TIMEOUT = 15
+
+
+def is_default_feed(url):
+    parsed = urlsplit(url)
+    default = urlsplit(DEFAULT_DOCUMENT_URL)
+    return (
+        parsed.scheme.lower() in ("http", "https")
+        and (parsed.hostname or "").lower() == (default.hostname or "").lower()
+    )
 
 
 def print_schema():
@@ -27,17 +37,22 @@ def print_schema():
         },
         "required": ["user", "topic"],
         "additionalProperties": False,
+        # soulshack sandboxes tools by default with the network blocked; this tool needs it.
+        "sandbox": {"allowNetwork": True},
     }
     print(json.dumps(schema, indent=2))
 
 
 def getsummary(user, topic):
+    import requests
+
     headers = {
         "User-Agent": "document_script",
         "Accept": "application/json",
     }
+    # DOCUMENT_KEY authenticates to your own DOCUMENT_URL; never send it to the default feed.
     document_key = os.environ.get("DOCUMENT_KEY", "").strip()
-    if document_key:
+    if document_key and not is_default_feed(DOCUMENT_URL):
         headers["Authorization"] = f"Bearer {document_key}"
 
     try:

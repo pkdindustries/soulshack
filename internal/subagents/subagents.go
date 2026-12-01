@@ -65,10 +65,21 @@ type LaunchRequest struct {
 	Memory         string // "" or "scratch" (default) | "channel"
 	Reply          string // "" or "relay" (default) | "direct" | "silent"
 	Announce       bool   // emit "delegating: <label>" action on launch
-	OnFinish       func() // guaranteed to run once when background work finishes or if Launch returns an error
+	OnFinish       func() // guaranteed to run once when background work finishes (or on sync error if OnReject is nil)
+	OnReject       func() // optional alternative to OnFinish called when Launch fails synchronously before starting
+	// Triggered marks a run started by a YAML agent's IRC trigger. Such runs are bounded by
+	// the agent's own max_concurrent and rate_limit, so they neither count against nor are
+	// refused by spawn_agent's --subagentmax / --subagentmaxperchat caps.
+	Triggered bool
+	// Passive marks a run nobody asked for (a trigger that matched ordinary chatter). Its
+	// failures, timeouts and empty reports are logged, never posted: the channel was not
+	// promised a report, and an outage must not turn every matching line into an error line.
+	Passive bool
 }
 
 type deliveryOptions struct {
+	// passive suppresses failure, timeout and empty-report lines; see LaunchRequest.Passive.
+	passive    bool
 	memoryMode string
 	replyMode  string
 	announce   bool
@@ -184,6 +195,20 @@ func newSpawnTool(tracker *Tracker, presets ...config.AgentConfig) tools.Tool {
 			req, err := buildSpawnLaunchRequest(chat, task, args)
 			if err != nil {
 				return "", tools.NewToolError(err.Error(), "SPAWN_REFUSED")
+			}
+
+			// A named agent's max_concurrent and rate_limit bind however it is started,
+			// so this takes the same limiter its IRC triggers do.
+			if name := strings.TrimSpace(args.String("agent")); name != "" {
+				if preset, ok := chat.GetConfig().AgentByName(name); ok {
+					limiter := tracker.LimiterFor(*preset)
+					if acquired, reason := limiter.TryAcquire(time.Now()); !acquired {
+						return "", tools.NewToolError(
+							fmt.Sprintf("agent %q is busy (%s); try again later", preset.Name, reason), "SPAWN_REFUSED")
+					}
+					req.OnFinish = limiter.Release
+					req.OnReject = limiter.ReleaseUnused
+				}
 			}
 
 			result, err := Launch(chat, tracker, req)
@@ -439,8 +464,10 @@ func patternSubsumedBy(reqPattern, allowPattern string) bool {
 	if reqPattern == allowPattern {
 		return true
 	}
+	// path.Match's '*' never matches '/', but a character class in the request can
+	// ("[^x]" does), so a request holding either is not provably narrower.
 	if allowPattern == "*" {
-		return !strings.Contains(reqPattern, "/")
+		return !strings.ContainsAny(reqPattern, "/[")
 	}
 	// Literal requested tool name: check directly against allowPattern.
 	if !strings.ContainsAny(reqPattern, "*?[\\") {
@@ -455,7 +482,7 @@ func patternSubsumedBy(reqPattern, allowPattern string) bool {
 			strings.HasPrefix(reqPattern, prefix) &&
 			strings.HasSuffix(reqPattern, suffix) {
 			mid := reqPattern[len(prefix) : len(reqPattern)-len(suffix)]
-			return !strings.Contains(mid, "/")
+			return !strings.ContainsAny(mid, "/[")
 		}
 	}
 	return false
@@ -484,7 +511,8 @@ func spawn(ctx context.Context, tracker *Tracker, req subagent.Request) (subagen
 
 // Launch starts a background child agent tracked by tracker and System.Go.
 // OnFinish (if non-nil) is guaranteed to run exactly once when background work
-// finishes or immediately if Launch returns an error.
+// finishes; if Launch fails synchronously before starting, OnReject runs instead
+// when set, otherwise OnFinish runs.
 func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest) (LaunchResult, error) {
 	var finishOnce sync.Once
 	finish := func() {
@@ -492,25 +520,48 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 			finishOnce.Do(req.OnFinish)
 		}
 	}
+	reject := func() {
+		if req.OnReject != nil {
+			finishOnce.Do(req.OnReject)
+			return
+		}
+		finish()
+	}
+
+	launched := false
+	admitted := false
+	var id uint64
+	var cancelSession context.CancelFunc
+	defer func() {
+		if !launched {
+			if admitted && tracker != nil {
+				tracker.forget(id)
+			}
+			if cancelSession != nil {
+				cancelSession()
+			}
+			reject()
+		}
+	}()
 
 	if chat == nil {
-		finish()
+		reject()
 		return LaunchResult{}, errors.New("chat context is nil")
 	}
 	sys := chat.GetSystem()
 	if sys == nil {
-		finish()
+		reject()
 		return LaunchResult{}, errors.New("bot system is unavailable")
 	}
 	cfg := chat.GetConfig()
 	if cfg == nil {
-		finish()
+		reject()
 		return LaunchResult{}, errors.New("bot configuration is unavailable")
 	}
 
 	task := strings.TrimSpace(req.Task)
 	if task == "" {
-		finish()
+		reject()
 		return LaunchResult{}, errors.New("task is required")
 	}
 
@@ -519,7 +570,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 		memoryMode = "scratch"
 	}
 	if err := config.ValidateAgentMemory(memoryMode); err != nil {
-		finish()
+		reject()
 		return LaunchResult{}, fmt.Errorf("invalid memory: %w", err)
 	}
 
@@ -528,33 +579,33 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 		replyMode = "relay"
 	}
 	if err := config.ValidateAgentReply(replyMode); err != nil {
-		finish()
+		reject()
 		return LaunchResult{}, fmt.Errorf("invalid reply: %w", err)
 	}
 
 	model := strings.TrimSpace(req.Model)
 	if model != "" && hasSpaceOrControl(model) {
-		finish()
+		reject()
 		return LaunchResult{}, fmt.Errorf("invalid model %q: cannot contain whitespace or control characters", model)
 	}
 
 	thinkingEffort := strings.TrimSpace(req.ThinkingEffort)
 	if thinkingEffort != "" {
 		if err := config.ValidateThinkingEffort(thinkingEffort); err != nil {
-			finish()
+			reject()
 			return LaunchResult{}, fmt.Errorf("invalid thinking_effort: %w", err)
 		}
 	}
 
 	if err := config.ValidateMaxTokens(req.MaxTokens); err != nil {
-		finish()
+		reject()
 		return LaunchResult{}, fmt.Errorf("invalid max_tokens: %w", err)
 	}
 
 	var temp *float32
 	if req.Temperature != nil {
 		if err := config.ValidateTemperature(float64(*req.Temperature)); err != nil {
-			finish()
+			reject()
 			return LaunchResult{}, fmt.Errorf("invalid temperature: %w", err)
 		}
 		v := *req.Temperature
@@ -564,7 +615,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	var topP *float64
 	if req.TopP != nil {
 		if err := config.ValidateTopP(*req.TopP); err != nil {
-			finish()
+			reject()
 			return LaunchResult{}, fmt.Errorf("invalid top_p: %w", err)
 		}
 		v := *req.TopP
@@ -574,7 +625,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	var topK *int
 	if req.TopK != nil {
 		if err := config.ValidateTopK(*req.TopK); err != nil {
-			finish()
+			reject()
 			return LaunchResult{}, fmt.Errorf("invalid top_k: %w", err)
 		}
 		v := *req.TopK
@@ -584,7 +635,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	var minP *float64
 	if req.MinP != nil {
 		if err := config.ValidateMinP(*req.MinP); err != nil {
-			finish()
+			reject()
 			return LaunchResult{}, fmt.Errorf("invalid min_p: %w", err)
 		}
 		v := *req.MinP
@@ -594,7 +645,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	var presencePenalty *float64
 	if req.PresencePenalty != nil {
 		if err := config.ValidatePresencePenalty(*req.PresencePenalty); err != nil {
-			finish()
+			reject()
 			return LaunchResult{}, fmt.Errorf("invalid presence_penalty: %w", err)
 		}
 		v := *req.PresencePenalty
@@ -602,7 +653,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	}
 
 	if req.Timeout < 0 {
-		finish()
+		reject()
 		return LaunchResult{}, fmt.Errorf("invalid timeout: must be non-negative, got %s", req.Timeout)
 	}
 
@@ -615,13 +666,18 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 
 	// Validate requested tools synchronously before admitting or announcing to IRC.
 	if err := llm.ValidateSubagentToolsRestricted(registry, reqTools, req.RestrictTools); err != nil {
-		finish()
+		reject()
 		return LaunchResult{}, err
 	}
 
-	sessionCtx, cancelSession := context.WithCancel(context.Background())
+	var sessionCtx context.Context
+	sessionCtx, cancelSession = context.WithCancel(context.Background())
 
-	var id uint64
+	var maxAgents, maxPerChat int
+	if cfg != nil && cfg.Bot != nil {
+		maxAgents = cfg.Bot.SubagentMax
+		maxPerChat = cfg.Bot.SubagentMaxPerChat
+	}
 	if tracker != nil {
 		var err error
 		id, err = tracker.admit(core.AgentInfo{
@@ -629,12 +685,13 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 			Conversation: chat.GetConversationKey(),
 			Source:       chat.GetSource(),
 			Started:      time.Now(),
-		}, cfg.Bot.SubagentMax, cfg.Bot.SubagentMaxPerChat, cancelSession)
+		}, !req.Triggered, maxAgents, maxPerChat, cancelSession)
 		if err != nil {
 			cancelSession()
-			finish()
+			reject()
 			return LaunchResult{}, err
 		}
+		admitted = true
 	}
 
 	// Snapshot channel history read-only BEFORE launching RunSubagent so the
@@ -662,14 +719,15 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 		MinP:            minP,
 		PresencePenalty: presencePenalty,
 		Tools:           reqTools,
-		RestrictTools:  req.RestrictTools,
-		Timeout:        req.Timeout,
-		History:        history,
-		Registry:       registry,
-		Config:         cfg,
+		RestrictTools:   req.RestrictTools,
+		Timeout:         req.Timeout,
+		History:         history,
+		Registry:        registry,
+		Config:          cfg,
 	}
 
 	opts := deliveryOptions{
+		passive:    req.Passive,
 		memoryMode: memoryMode,
 		replyMode:  replyMode,
 		announce:   req.Announce,
@@ -690,11 +748,20 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	if !ok {
 		if tracker != nil {
 			tracker.forget(id)
+			admitted = false
 		}
 		cancelSession()
-		finish()
+		reject()
 		return LaunchResult{}, errors.New("bot is shutting down")
 	}
+	launched = true
+	startedClosed := false
+	defer func() {
+		if !startedClosed {
+			cancelSession()
+			close(started)
+		}
+	}()
 
 	if req.Announce {
 		// Announced regardless of showtoolactions: the turn ends with work outstanding.
@@ -705,6 +772,7 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 		logModel = cfg.Bot.SubagentModel
 	}
 	loggerFor(chat).Info("agent_started", "agent", label, "model", logModel, "memory", memoryMode, "reply", replyMode)
+	startedClosed = true
 	close(started)
 
 	return LaunchResult{Started: true, Session: label, Done: done}, nil
@@ -716,7 +784,7 @@ func run(runCtx, sessionCtx context.Context, chat core.ChatContextInterface, spe
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error("agent_panic", "panic", r, "stack", string(debug.Stack()))
-			if opts.replyMode != "silent" && runCtx.Err() == nil && sessionCtx.Err() == nil {
+			if opts.replyMode != "silent" && !opts.passive && runCtx.Err() == nil && sessionCtx.Err() == nil {
 				chat.ReplyAction(fmt.Sprintf("%s failed: internal error", spec.Label))
 			}
 		}
@@ -760,15 +828,16 @@ func run(runCtx, sessionCtx context.Context, chat core.ChatContextInterface, spe
 		// Bot shutdown or explicit /clear cancellation: stay silent.
 		case lifecycleCtx.Err() != nil || errors.Is(execErr, context.Canceled):
 			logger.Info("agent_canceled", "duration_ms", duration.Milliseconds())
-		// Timeout: the channel was promised a report, so say it gave up (unless silent).
+		// Timeout: a requested run owes the channel a report, so say it gave up
+		// (unless silent, or passive, where nobody was promised anything).
 		case errors.Is(execErr, context.DeadlineExceeded):
 			logger.Error("agent_timeout", "duration_ms", duration.Milliseconds())
-			if opts.replyMode != "silent" {
+			if opts.replyMode != "silent" && !opts.passive {
 				execChat.ReplyAction(fmt.Sprintf("%s gave up after %s", spec.Label, duration.Round(time.Second)))
 			}
 		default:
 			logger.Error("agent_failed", "duration_ms", duration.Milliseconds(), "error", err)
-			if opts.replyMode != "silent" {
+			if opts.replyMode != "silent" && !opts.passive {
 				execChat.ReplyAction(fmt.Sprintf("%s failed: %s", spec.Label, llm.SanitizeError(err)))
 			}
 		}
@@ -806,7 +875,17 @@ func deliverWithLifecycle(lifecycleCtx context.Context, chat core.ChatContextInt
 	}
 
 	// Own budget, not the child's leftovers: one timeout to wait for the conversation, one to answer.
-	budget := 2 * spec.Config.API.Timeout
+	// Taken from the live config: the child may have run for minutes since the launch snapshot.
+	budgetCfg := spec.Config
+	if sys := chat.GetSystem(); sys != nil {
+		if live := sys.GetConfig(); live != nil && live.API != nil {
+			budgetCfg = live
+		}
+	}
+	var budget time.Duration
+	if budgetCfg != nil && budgetCfg.API != nil {
+		budget = 2 * budgetCfg.API.Timeout
+	}
 	if budget <= 0 {
 		budget = defaultTimeout
 	}
@@ -851,7 +930,24 @@ func deliverWithLifecycle(lifecycleCtx context.Context, chat core.ChatContextInt
 
 	default: // "relay"
 		if text == "" {
+			if opts.passive {
+				return
+			}
 			text = "(the agent returned no reply)"
+		}
+		// Nothing to answer in context: relay verbatim without opening (and so creating)
+		// a conversation that does not exist yet. Only short-circuit when !snap.Exists;
+		// an existing-but-empty conversation may have an active turn or /clear in flight
+		// and must serialize through WithConversation.
+		if sys := deliveryChat.GetSystem(); sys != nil && sys.GetMemory() != nil {
+			if snap, err := core.InspectConversation(deliveryChat); err == nil && !snap.Exists {
+				if isShutdownOrCanceled() {
+					loggerFor(deliveryChat).Info("agent_delivery_canceled", "agent", label)
+					return
+				}
+				replyVerbatim(deliveryChat, deliveryChat.Reply, label, text)
+				return
+			}
 		}
 		core.WithConversation(deliveryChat, "subagent", func(turn *core.Turn) {
 			if isShutdownOrCanceled() {
@@ -860,6 +956,10 @@ func deliverWithLifecycle(lifecycleCtx context.Context, chat core.ChatContextInt
 			}
 			// Conversation forgotten: relay verbatim rather than answer out of context.
 			if turn.Conversation.Len() == 0 {
+				if isShutdownOrCanceled() {
+					loggerFor(deliveryChat).Info("agent_delivery_canceled", "agent", label)
+					return
+				}
 				replyVerbatim(turn, turn.Reply, label, text)
 				return
 			}
@@ -897,10 +997,10 @@ func recordChannelMemory(deliveryChat core.ChatContextInterface, isShutdownOrCan
 		}
 		msgs := make([]messages.ChatMessage, 0, 2)
 		if task = strings.TrimSpace(task); task != "" {
-			msgs = append(msgs, messages.ChatMessage{Role: messages.MessageRoleUser, Content: task})
+			msgs = append(msgs, llm.BoundForStorage(turn, messages.ChatMessage{Role: messages.MessageRoleUser, Content: task}))
 		}
 		if text = strings.TrimSpace(text); text != "" {
-			msgs = append(msgs, messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: text})
+			msgs = append(msgs, llm.BoundForStorage(turn, messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: text}))
 		}
 		if len(msgs) > 0 {
 			if err := turn.Conversation.Append(msgs); err != nil {

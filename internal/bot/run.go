@@ -22,7 +22,12 @@ import (
 )
 
 const (
-	defaultMaxRetries     = 5
+	// defaultMaxRetries allows the full backoff ladder (2s, 4s, 8s, 16s, 32s, 60s, 60s):
+	// about three minutes of outage before the process gives up.
+	defaultMaxRetries = 8
+	// defaultStableUptime is how long a session must last before it counts as a
+	// recovery that resets the retry budget and backoff.
+	defaultStableUptime   = 60 * time.Second
 	defaultRetryBaseDelay = 2 * time.Second
 	defaultRetryMaxDelay  = 60 * time.Second
 	defaultRetryJitter    = 0.25
@@ -30,7 +35,11 @@ const (
 )
 
 type reconnectPolicy struct {
-	maxRetries     int
+	maxRetries int
+	// stableAfter is the minimum time a session must remain connected after reaching
+	// CONNECTED to reset the retry budget. Zero resets on any connection.
+	stableAfter    time.Duration
+	now            func() time.Time
 	baseDelay      time.Duration
 	maxDelay       time.Duration
 	jitterFraction float64
@@ -41,6 +50,8 @@ type reconnectPolicy struct {
 func defaultReconnectPolicy() reconnectPolicy {
 	return reconnectPolicy{
 		maxRetries:     defaultMaxRetries,
+		stableAfter:    defaultStableUptime,
+		now:            time.Now,
 		baseDelay:      defaultRetryBaseDelay,
 		maxDelay:       defaultRetryMaxDelay,
 		jitterFraction: defaultRetryJitter,
@@ -235,11 +246,11 @@ func registerEventHandlers(
 	ircClient *girc.Client,
 	behaviorRegistry *behaviors.Registry,
 	fatalErr chan<- error,
-	connected *atomic.Bool,
+	onConnected func(),
 ) {
-	if connected != nil {
+	if onConnected != nil {
 		ircClient.Handlers.Add(girc.CONNECTED, func(_ *girc.Client, _ girc.Event) {
-			connected.Store(true)
+			onConnected()
 		})
 	}
 
@@ -301,7 +312,11 @@ func runWithIRCClient(
 ) error {
 	// Channel for fatal IRC errors (nick taken, channel join failures)
 	fatalErr := make(chan error, 1)
-	var connected atomic.Bool
+	nowFn := policy.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var connectedAt atomic.Pointer[time.Time]
 
 	runCtx, stopWatcher := startShutdownWatcher(
 		ctx,
@@ -310,7 +325,10 @@ func runWithIRCClient(
 	)
 	defer stopWatcher()
 
-	registerEventHandlers(runCtx, sys, ircClient, behaviorRegistry, fatalErr, &connected)
+	registerEventHandlers(runCtx, sys, ircClient, behaviorRegistry, fatalErr, func() {
+		t := nowFn()
+		connectedAt.CompareAndSwap(nil, &t)
+	})
 
 	logFields := []any{
 		"server", ircClient.Config.Server,
@@ -322,8 +340,13 @@ func runWithIRCClient(
 	return runConnectLoop(
 		ctx,
 		ircClient.Connect,
-		connected.Load,
-		func() { connected.Store(false) },
+		func() (time.Time, bool) {
+			if t := connectedAt.Load(); t != nil {
+				return *t, true
+			}
+			return time.Time{}, false
+		},
+		func() { connectedAt.Store(nil) },
 		fatalErr,
 		policy,
 		logFields,
@@ -331,12 +354,14 @@ func runWithIRCClient(
 }
 
 // runConnectLoop manages IRC connection attempts with exponential backoff + jitter,
-// reconnects on unexpected clean disconnects, and resets the retry budget after any
-// connection that reaches the CONNECTED state.
+// reconnects on unexpected clean disconnects, and resets the retry budget only after a
+// connection that reached the CONNECTED state and remained connected for policy.stableAfter.
+// A session the server drops moments after welcome therefore backs off like a failed
+// connection instead of reconnecting at the base delay forever.
 func runConnectLoop(
 	ctx context.Context,
 	connect func() error,
-	wasConnected func() bool,
+	connectedAt func() (time.Time, bool),
 	resetConnected func(),
 	fatalErr <-chan error,
 	policy reconnectPolicy,
@@ -345,6 +370,11 @@ func runConnectLoop(
 	sleepFn := policy.sleep
 	if sleepFn == nil {
 		sleepFn = sleepWithCancel
+	}
+
+	nowFn := policy.now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 
 	consecutiveFailures := 0
@@ -375,8 +405,15 @@ func runConnectLoop(
 		default:
 		}
 
-		if wasConnected != nil && wasConnected() {
-			consecutiveFailures = 0
+		if connectedAt != nil {
+			if since, ok := connectedAt(); ok {
+				uptime := nowFn().Sub(since)
+				if uptime >= policy.stableAfter {
+					consecutiveFailures = 0
+				} else {
+					slog.Warn("connection_unstable", "uptime", uptime.String(), "stable_after", policy.stableAfter.String())
+				}
+			}
 		}
 
 		if err != nil {

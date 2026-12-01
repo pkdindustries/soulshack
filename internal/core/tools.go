@@ -55,6 +55,16 @@ func ChannelWriteTools(registry *tools.ToolRegistry) []string {
 	return names
 }
 
+// LoadToolSpec loads a tool spec into registry, routing multi-server MCP specs
+// (path.json#servername) through LoadMCPServer and everything else through LoadToolAuto,
+// which would look for a file literally named "path.json#servername".
+func LoadToolSpec(registry *tools.ToolRegistry, spec string) (tools.LoadResult, error) {
+	if _, serverName := tools.ParseServerSpec(spec); serverName != "" {
+		return registry.LoadMCPServer(spec)
+	}
+	return registry.LoadToolAuto(spec)
+}
+
 // AddToolWithStore trial-loads spec into a derived registry, checks context budget via check
 // (when non-nil), loads spec into registry, and records spec in store's Bot.Tools.
 // Tool I/O runs under toolMu without holding store's update mutex.
@@ -76,7 +86,7 @@ func AddToolWithStore(
 	// Trial-load in a derived registry so a misfit can't close live MCP clients.
 	candidate := registry.Derive()
 	defer candidate.Close()
-	if _, err := candidate.LoadToolAuto(spec); err != nil {
+	if _, err := LoadToolSpec(candidate, spec); err != nil {
 		return tools.LoadResult{}, err
 	}
 
@@ -92,12 +102,13 @@ func AddToolWithStore(
 		return tools.LoadResult{}, err
 	}
 
-	existed := make(map[string]bool)
+	// Remember what each name held, so a rejected reload can put it back.
+	existed := make(map[string]tools.Tool)
 	for _, t := range registry.All() {
-		existed[t.GetName()] = true
+		existed[t.GetName()] = t
 	}
 
-	result, err := registry.LoadToolAuto(spec)
+	result, err := LoadToolSpec(registry, spec)
 	if err != nil {
 		return tools.LoadResult{}, err
 	}
@@ -117,10 +128,15 @@ func AddToolWithStore(
 			return nil
 		})
 		if budgetErr != nil {
+			// "Not added" must be true: drop what is new, and put back what a reload
+			// replaced unless the previous tool was an MCP tool whose client was already
+			// retired on replacement.
 			for _, srv := range result.Servers {
 				for _, name := range srv.ToolNames {
-					if !existed[name] {
-						registry.Remove(name)
+					previous, replaced := existed[name]
+					registry.Remove(name)
+					if replaced && previous != nil && previous.GetType() != "mcp" {
+						registry.Register(previous)
 					}
 				}
 			}

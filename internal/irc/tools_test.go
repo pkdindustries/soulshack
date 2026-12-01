@@ -297,7 +297,11 @@ func TestIrcBan_ValidationAndActiveChannel(t *testing.T) {
 	cfg.Server.Channel = "#default"
 	cfg.Bot.Admins = []string{"owner!u@h"}
 
-	badTargets := []string{"", "   ", "*", "???", "*!*@*", "*!*@*.*", "*!~*@*", "?*!*@*", "a b", "bad\ntarget"}
+	badTargets := []string{"", "   ", "*", "???", "*!*@*", "*!*@*.*", "*!~*@*", "?*!*@*", "a b", "bad\ntarget",
+		// Without a nick, servers store these as *!user@host.
+		"*@*", "@*", "~*@*", "*@*.*", "?@*",
+		// Without a host, servers store these as nick!user@*.
+		"*!~*", "*!~", "*!~?", "*!*"}
 	for _, target := range badTargets {
 		t.Run("reject/"+target, func(t *testing.T) {
 			chat := &banRecordingContext{
@@ -335,4 +339,76 @@ func TestIrcBan_ValidationAndActiveChannel(t *testing.T) {
 			t.Fatalf("unexpected bans: %v", chat.bans)
 		}
 	})
+}
+
+func TestIrcModeSetRejectsBroadBanMasks(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Bot.Admins = []string{"owner!u@h"}
+	run := func(modes string) (*modeRecordingContext, error) {
+		chat := &modeRecordingContext{MockChatContext: mocktest.NewMockContext().WithConfig(cfg).WithAdmin(true)}
+		chat.ChannelUsers[cfg.Server.Channel] = []core.ChannelUser{{Nick: chat.GetBotNick(), IsOp: true}}
+		_, err := newIrcModeSetTool().Execute(core.WithChat(chat, chat), map[string]any{"modes": modes})
+		return chat, err
+	}
+
+	for _, modes := range []string{
+		"+b *!*@*",
+		"b *@*",
+		"+mb *!*@*.*",
+		"-o+b bob ~*@*",
+		"+kb * *!~*",
+		"-l+b *!*@*",
+		"+lb 50 *!*@*",
+		"-k+b *!*@*",
+		"+bb *!*@evil.example *!*@*",
+	} {
+		chat, err := run(modes)
+		if err == nil || len(chat.modes) != 0 {
+			t.Errorf("mode_set %q: err=%v modes=%+v, want refusal with nothing sent", modes, err, chat.modes)
+		}
+	}
+	for _, modes := range []string{
+		"+b *!*@evil.example",
+		"-b *!*@*",
+		"-b+b *!*@* *!*@evil.example",
+		"+kb * *!*@evil.example",
+		"+lb 50 *!*@evil.example",
+		"-k+b secret *!*@evil.example",
+		"+b",
+		"+m",
+		"+o bob",
+	} {
+		chat, err := run(modes)
+		if err != nil || len(chat.modes) != 1 {
+			t.Errorf("mode_set %q: err=%v modes=%+v, want it sent", modes, err, chat.modes)
+		}
+	}
+
+	// Custom ISUPPORT CHANMODES is respected when mapping flags to parameters.
+	chat := &modeRecordingContext{MockChatContext: mocktest.NewMockContext().WithConfig(cfg).WithAdmin(true)}
+	chat.ChannelUsers[cfg.Server.Channel] = []core.ChannelUser{{Nick: chat.GetBotNick(), IsOp: true}}
+	chat.SetServerOption("CHANMODES", "b,k,z,m")
+	if _, err := newIrcModeSetTool().Execute(core.WithChat(chat, chat), map[string]any{"modes": "+zb * *!*@evil.example"}); err != nil {
+		t.Errorf("mode_set with ISUPPORT Type C +z failed: %v", err)
+	}
+	if _, err := newIrcModeSetTool().Execute(core.WithChat(chat, chat), map[string]any{"modes": "-z+b *!*@*"}); err == nil {
+		t.Error("mode_set with ISUPPORT Type C -z+b *!*@* unexpectedly succeeded")
+	}
+}
+
+// A tool running inside a turn receives *core.Turn, which must still expose the
+// channel exactly as the server named it rather than the case-folded conversation key.
+func TestActiveChannelSeesTargetThroughTurn(t *testing.T) {
+	cfg := mocktest.DefaultTestConfig()
+	cfg.Server.Channel = "#default"
+	for _, channel := range []string{"#café", "#русскийканалы", "#Foo[x]"} {
+		chat := &banRecordingContext{
+			MockChatContext: mocktest.NewMockContext().WithConfig(cfg).WithAdmin(true),
+			target:          channel,
+		}
+		turn := &core.Turn{ChatContextInterface: chat}
+		if got := activeChannel(turn); got != channel {
+			t.Errorf("activeChannel through Turn = %q, want %q", got, channel)
+		}
+	}
 }

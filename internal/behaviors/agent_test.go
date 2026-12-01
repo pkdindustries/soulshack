@@ -2,7 +2,9 @@ package behaviors
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -541,9 +543,7 @@ func TestAgentBehaviorSemaphoreRateLimitAndReleaseOnLaunchError(t *testing.T) {
 		t.Fatal(err)
 	}
 	settled(t, abFail.execute(ctx, ev))
-	abFail.mu.Lock()
-	leakedActive := abFail.active
-	abFail.mu.Unlock()
+	leakedActive := abFail.limiter.Active()
 	if leakedActive != 0 {
 		t.Fatalf("semaphore leaked after synchronous Launch error: active=%d", leakedActive)
 	}
@@ -637,9 +637,7 @@ func TestAgentBehaviorConcurrentRaceFreeMatchingAndCancelSession(t *testing.T) {
 		t.Fatalf("CancelSession canceled %d agents, want 1", n)
 	}
 	settled(t, done)
-	ab.mu.Lock()
-	activeAfterCancel := ab.active
-	ab.mu.Unlock()
+	activeAfterCancel := ab.limiter.Active()
 	if activeAfterCancel != 0 {
 		t.Fatalf("semaphore active = %d after CancelSession, want 0", activeAfterCancel)
 	}
@@ -652,4 +650,126 @@ func settled(t *testing.T, done <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the observation never finished")
 	}
+}
+
+func TestAgentBehaviorErrNoMatchingToolsExplicitReplyAndNoTokenBurn(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	tracker := subagents.NewTracker()
+	sys.SetAgents(tracker)
+
+	now := time.Unix(1000, 0)
+	ab, err := NewAgentBehavior(config.AgentConfig{
+		Name:          "checker",
+		Tools:         []string{"missing__tool"},
+		MaxConcurrent: 1,
+		RateBurst:     2,
+		RateInterval:  10 * time.Minute,
+		Reply:         "direct",
+		Triggers: []config.AgentTriggerConfig{
+			{Command: "!check"},
+			{Match: "^ping$"},
+		},
+	}, tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ab.now = func() time.Time { return now }
+
+	// Explicit trigger fails > RateBurst times: every attempt must report the missing
+	// tools message (never degrading to "busy" from burned tokens).
+	explicitEv := &girc.Event{Command: girc.PRIVMSG, Source: &girc.Source{Name: "alice"}, Params: []string{"#test", "!check status"}}
+	for i := range 3 {
+		ctx := mocktest.NewMockContext().WithSystem(sys).WithAddressed(false)
+		settled(t, ab.execute(ctx, explicitEv))
+		replies := ctx.AllReplies()
+		if len(replies) != 1 || !strings.Contains(replies[0], "tools are not loaded") {
+			t.Fatalf("attempt %d replies = %q, want tools-not-loaded notice", i+1, replies)
+		}
+	}
+	if got := ab.limiter.Active(); got != 0 {
+		t.Fatalf("active = %d after ErrNoMatchingTools failures, want 0", got)
+	}
+
+	// Passive trigger with missing tools stays silent and also does not burn tokens.
+	passiveCtx := mocktest.NewMockContext().WithSystem(sys).WithAddressed(false)
+	passiveEv := &girc.Event{Command: girc.PRIVMSG, Source: &girc.Source{Name: "alice"}, Params: []string{"#test", "ping"}}
+	settled(t, ab.execute(passiveCtx, passiveEv))
+	if replies := passiveCtx.AllReplies(); len(replies) != 0 {
+		t.Fatalf("passive trigger emitted replies on ErrNoMatchingTools: %q", replies)
+	}
+
+	// Once the tool is registered, the full RateBurst of 2 must still be available.
+	sys.ToolRegistry.Register(&tools.Func{Name: "missing__tool", Desc: "loaded"})
+	var ran atomic.Int32
+	sys.SetLLM(&mocktest.MockLLM{
+		Subagent: func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			ran.Add(1)
+			return core.SubagentResult{Text: "ok"}, nil
+		},
+	})
+	for range 2 {
+		ctx := mocktest.NewMockContext().WithSystem(sys).WithAddressed(false)
+		settled(t, ab.execute(ctx, explicitEv))
+	}
+	if got := ran.Load(); got != 2 {
+		t.Fatalf("runs after tool loaded = %d, want full burst of 2", got)
+	}
+}
+
+func TestAgentBehaviorPMNonFallthroughVsFallthroughPassivity(t *testing.T) {
+	runPMCase := func(t *testing.T, fallthroughFlag bool, subagentFn func(context.Context, core.SubagentSpec) (core.SubagentResult, error)) (replies, actions []string) {
+		t.Helper()
+		sys := mocktest.NewMockSystem(t)
+		tracker := subagents.NewTracker()
+		sys.SetAgents(tracker)
+		sys.SetLLM(&mocktest.MockLLM{Subagent: subagentFn})
+
+		ab, err := NewAgentBehavior(config.AgentConfig{
+			Name:  "pm-helper",
+			Reply: "relay",
+			Triggers: []config.AgentTriggerConfig{
+				{Match: "^help", Private: boolPtr(true), Fallthrough: fallthroughFlag},
+			},
+		}, tracker)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := mocktest.NewMockContext().WithSystem(sys).WithPrivate(true).WithAddressed(false).WithSource("alice")
+		ev := &girc.Event{Command: girc.PRIVMSG, Source: &girc.Source{Name: "alice"}, Params: []string{"soulshack", "help me"}}
+		settled(t, ab.execute(ctx, ev))
+		return ctx.AllReplies(), ctx.AllActions()
+	}
+
+	t.Run("non-fallthrough PM trigger is explicit and reports errors and empty replies", func(t *testing.T) {
+		_, actions := runPMCase(t, false, func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			return core.SubagentResult{}, errors.New("backend down")
+		})
+		if len(actions) != 1 || !strings.Contains(actions[0], "failed") {
+			t.Fatalf("non-fallthrough PM error actions = %q, want failure notice", actions)
+		}
+
+		replies, _ := runPMCase(t, false, func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			return core.SubagentResult{Text: ""}, nil
+		})
+		if len(replies) != 1 || !strings.Contains(replies[0], "returned no reply") {
+			t.Fatalf("non-fallthrough PM empty replies = %q, want no-reply notice", replies)
+		}
+	})
+
+	t.Run("fallthrough PM watcher stays passive and silent on errors and empty replies", func(t *testing.T) {
+		replies, actions := runPMCase(t, true, func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			return core.SubagentResult{}, errors.New("backend down")
+		})
+		if len(replies) != 0 || len(actions) != 0 {
+			t.Fatalf("fallthrough PM watcher spoke on error: replies=%q actions=%q", replies, actions)
+		}
+
+		replies, actions = runPMCase(t, true, func(context.Context, core.SubagentSpec) (core.SubagentResult, error) {
+			return core.SubagentResult{Text: ""}, nil
+		})
+		if len(replies) != 0 || len(actions) != 0 {
+			t.Fatalf("fallthrough PM watcher spoke on empty reply: replies=%q actions=%q", replies, actions)
+		}
+	})
 }

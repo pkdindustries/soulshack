@@ -19,7 +19,7 @@ func running(t *testing.T, tracker *Tracker, label, conversation, source string,
 		Conversation: conversation,
 		Source:       source,
 		Started:      time.Now().Add(-age),
-	}, 0, 0, nil); err != nil {
+	}, true, 0, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 }

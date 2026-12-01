@@ -95,7 +95,8 @@ func TestConfigFieldsRejectWithExplanation(t *testing.T) {
 		{"addressed", "maybe", "'true' or 'false'"},
 		{"stream", "maybe", "'true' or 'false'"},
 		{"maxtokens", "many", "valid integer"},
-		{"maxtokens", "0", "at least 1"},
+		// 0 is accepted: it restores the provider default, exactly as startup allows.
+		{"maxtokens", "-1", "at least 0"},
 		{"maxcontext", "-5", "at least 0"},
 		{"chunkmax", "-1", "at least 4"},
 		{"chunkmax", "3", "at least 4"},
@@ -230,5 +231,60 @@ func TestEffortFieldAndThinkingEffortAlias(t *testing.T) {
 	(&GetCommand{}).Execute(ctx.Turn())
 	if got := ctx.LastReply(); got != "effort: low" {
 		t.Fatalf("/get effort = %q, want effort: low", got)
+	}
+}
+
+func TestMaxTokensZeroAccepted(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	ctx := mocktest.NewTurnContext(t, sys, "test").WithAdmin(true)
+
+	ctx.WithArgs("/set", "maxtokens", "0")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "maxtokens set to: 0" {
+		t.Fatalf("/set maxtokens 0 = %q, want %q", got, "maxtokens set to: 0")
+	}
+	if got := sys.GetConfig().Model.MaxTokens; got != 0 {
+		t.Fatalf("Model.MaxTokens = %d, want 0", got)
+	}
+
+	ctx.WithArgs("/get", "maxtokens")
+	(&GetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "maxtokens: 0" {
+		t.Fatalf("/get maxtokens = %q, want %q", got, "maxtokens: 0")
+	}
+}
+
+func TestTopPAlias(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	ctx := mocktest.NewTurnContext(t, sys, "test").WithAdmin(true)
+
+	ctx.WithArgs("/set", "top_p", "0.85")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "top_p set to: 0.85" {
+		t.Fatalf("/set top_p 0.85 = %q, want %q", got, "top_p set to: 0.85")
+	}
+	if got := sys.GetConfig().Model.TopP; got != 0.85 {
+		t.Fatalf("Model.TopP = %v, want 0.85", got)
+	}
+
+	ctx.WithArgs("/get", "top_p")
+	(&GetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "top_p: 0.85" {
+		t.Fatalf("/get top_p = %q, want %q", got, "top_p: 0.85")
+	}
+
+	ctx.WithArgs("/get", "topp")
+	(&GetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "topp: 0.85" {
+		t.Fatalf("/get topp = %q, want %q", got, "topp: 0.85")
+	}
+
+	ctx.WithArgs("/set", "top_p", "default")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "top_p set to: default" {
+		t.Fatalf("/set top_p default = %q, want %q", got, "top_p set to: default")
+	}
+	if got := sys.GetConfig().Model.TopP; got != 0 {
+		t.Fatalf("Model.TopP after default = %v, want 0", got)
 	}
 }

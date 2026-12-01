@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,15 +27,16 @@ type llmHolder struct {
 }
 
 type SystemImpl struct {
-	Memory     *memory.Memory
-	Tools      *tools.ToolRegistry
-	AgentTools *tools.ToolRegistry
-	Config     *config.Store
-	Agents     core.Agents
-	llm        atomic.Pointer[llmHolder]
+	Memory *memory.Memory
+	Tools  *tools.ToolRegistry
+	Config *config.Store
+	Agents core.Agents
+	llm    atomic.Pointer[llmHolder]
 
-	agentPrivateTools map[string]bool
-	toolMu            sync.Mutex
+	// agentRegistries holds one derived registry per YAML agent that loads its own
+	// tool paths, keyed by agentKey. Written only during NewSystem.
+	agentRegistries map[string]*tools.ToolRegistry
+	toolMu          sync.Mutex
 
 	lifeMu    sync.Mutex
 	runCtx    context.Context
@@ -53,7 +55,11 @@ func (s *SystemImpl) GetConfig() *config.Configuration {
 
 // UpdateConfig validates and publishes a config change, synchronizing dependent runtime
 // state (Memory budget/TTL and the LLM client) atomically under the config write lock.
+// It also holds toolMu, so a budget-affecting /set cannot land between a tool load's
+// budget check and its install (lock order: toolMu, then the config store).
 func (s *SystemImpl) UpdateConfig(fn func(*config.Configuration) error) error {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
 	return s.Config.Update(func(candidate *config.Configuration) error {
 		prev := s.Config.Snapshot()
 		if err := fn(candidate); err != nil {
@@ -96,7 +102,7 @@ func (s *SystemImpl) AddTool(spec string, check func(*config.Configuration, *too
 	defer s.wg.Done()
 	if check == nil {
 		check = func(cfg *config.Configuration, reg *tools.ToolRegistry) error {
-			return llm.CheckContextBudgetFor(cfg, reg, s.GetAgentToolRegistry)
+			return llm.CheckContextBudgetFor(cfg, reg, llm.AgentRegistryForTrial(s.Tools, reg, s.GetAgentToolRegistry))
 		}
 	}
 	return core.AddToolWithStore(&s.toolMu, s.Tools, s.Config, spec, check)
@@ -115,8 +121,8 @@ func (s *SystemImpl) GetToolRegistry() *tools.ToolRegistry {
 }
 
 func (s *SystemImpl) GetAgentToolRegistry(agentName string) *tools.ToolRegistry {
-	if s.AgentTools != nil && s.agentPrivateTools[strings.ToLower(strings.TrimSpace(agentName))] {
-		return s.AgentTools
+	if reg, ok := s.agentRegistries[agentKey(agentName)]; ok {
+		return reg
 	}
 	return s.Tools
 }
@@ -190,18 +196,14 @@ func (s *SystemImpl) Close(ctx context.Context) error {
 		}
 
 		closeRegistries := func() {
-			if s.AgentTools != nil {
-				if err := s.AgentTools.Close(); err != nil {
-					errs = append(errs, fmt.Errorf("close agent tools: %w", err))
-				}
-			}
+			errs = append(errs, s.closeAgentRegistries()...)
 			if s.Tools != nil {
 				if err := s.Tools.Close(); err != nil {
 					errs = append(errs, fmt.Errorf("close tools: %w", err))
 				}
 			}
 		}
-		if s.Tools != nil || s.AgentTools != nil {
+		if s.Tools != nil || len(s.agentRegistries) > 0 {
 			if !timedOut {
 				s.toolMu.Lock()
 				closeRegistries()
@@ -232,7 +234,9 @@ func isSoulshackEnv(name string) bool {
 
 // scrubSoulshackEnv removes all SOULSHACK_* environment variables from the current process
 // after configuration has been loaded so neither sandboxed nor unsandboxed tool subprocesses
-// can read API keys, SASL passwords, channel keys, or other bot configuration from the environment.
+// inherit API keys, SASL passwords, channel keys, or other bot configuration. This only edits
+// the runtime's copy: the launch environment the kernel exposes (/proc/<pid>/environ,
+// KERN_PROCARGS2) is cleared separately by main's hideLaunchEnv re-exec.
 func scrubSoulshackEnv() []string {
 	var scrubbed []string
 	for _, entry := range os.Environ() {
@@ -250,6 +254,20 @@ func scrubSoulshackEnv() []string {
 		slog.Debug("env_scrubbed", "count", len(scrubbed), "names", scrubbed)
 	}
 	return scrubbed
+}
+
+// sandboxSetupHint tells the operator how to satisfy or opt out of the default sandbox on goos.
+func sandboxSetupHint(goos string) string {
+	switch goos {
+	case "darwin":
+		return "install the platform sandbox backend or pass --sandbox=false to run tools unsandboxed"
+	case "linux":
+		return "the Linux backend needs a root-owned regular /usr/bin/bwrap (bubblewrap), which NixOS and some minimal images cannot provide; install it or pass --sandbox=false to run tools unsandboxed"
+	case "windows":
+		return "there is no sandbox backend on Windows; pass --sandbox=false to run tools unsandboxed"
+	default:
+		return fmt.Sprintf("there is no sandbox backend on %s; pass --sandbox=false to run tools unsandboxed", goos)
+	}
 }
 
 func NewSystem(c *config.Configuration) (core.System, error) {
@@ -270,7 +288,7 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 		sb, err := newSandbox(baseCfg)
 		if err != nil {
 			runCancel()
-			return nil, fmt.Errorf("initialize sandbox: %w (install the platform sandbox backend or pass --sandbox=false to run tools unsandboxed)", err)
+			return nil, fmt.Errorf("initialize sandbox: %w (%s)", err, sandboxSetupHint(runtime.GOOS))
 		}
 		if err := probeSandbox(sb); err != nil {
 			runCancel()
@@ -324,19 +342,27 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 				toolErrors++
 				continue
 			}
-			recordLoadedSpec(loadedSpecs, toolSpec, res, false)
+			recordLoadedSpec(loadedSpecs, toolSpec, res)
 		}
 	}
 
 	if len(resolved.Agents) > 0 {
 		toolErrors += s.resolveAgentTools(resolved.Agents, loadedSpecs, failedSpecs)
 		s.Config = config.NewStore(resolved)
+		// An allowlist that matches no loaded tool would refuse every run of the agent.
+		for _, agent := range resolved.Agents {
+			if len(agent.Tools) == 0 {
+				continue
+			}
+			if err := llm.ValidateSubagentToolsRestricted(s.GetAgentToolRegistry(agent.Name), agent.Tools, true); err != nil {
+				slog.Warn("agent_tools_unsatisfiable", "agent", agent.Name, "tools", agent.Tools, "error", err)
+				toolErrors++
+			}
+		}
 	}
 
 	closeStartupRegistries := func() {
-		if s.AgentTools != nil {
-			_ = s.AgentTools.Close()
-		}
+		_ = s.closeAgentRegistries()
 		_ = s.Tools.Close()
 	}
 

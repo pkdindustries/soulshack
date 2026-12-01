@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -161,10 +162,13 @@ func TestCreateAgentWithAStoreOffersPollyBuiltins(t *testing.T) {
 	for _, tool := range offered {
 		names[tool.GetName()] = true
 	}
-	for _, builtin := range polly.BuiltinToolNames() {
+	for _, builtin := range readOnlyBuiltins() {
 		if !names[builtin] {
 			t.Errorf("agent did not offer polly built-in %s; got %v", builtin, names)
 		}
+	}
+	if names[polly.BuiltinRestoreArtifact] {
+		t.Errorf("agent must never offer %s by default; got %v", polly.BuiltinRestoreArtifact, names)
 	}
 }
 
@@ -260,4 +264,98 @@ func TestToolActionsAnnounceSpawningButNotActions(t *testing.T) {
 	if len(actions) != 1 || actions[0] != "calling "+subagent.ToolName+", names" {
 		t.Fatalf("unexpected announcement: %q", actions)
 	}
+}
+
+type errorStreamClient struct {
+	err error
+}
+
+func (c errorStreamClient) ChatCompletionStream(_ context.Context, _ *polly.CompletionRequest, _ polly.EventStreamProcessor) <-chan *messages.StreamEvent {
+	ch := make(chan *messages.StreamEvent, 1)
+	ch <- &messages.StreamEvent{Type: messages.EventTypeError, Error: c.err}
+	close(ch)
+	return ch
+}
+
+func TestUnreportedAgentErrorsEmitSingleLine(t *testing.T) {
+	t.Run("deadline exceeded emits single timeout line", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		sys.LLM = &PollyLLM{client: slowCancelClient{}}
+		timedCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		ctx := mocktest.NewMockContext().WithContext(timedCtx).WithSystem(sys)
+
+		var chunks []string
+		var doneErr error
+		core.WithConversation(ctx, "timeout", func(turn *core.Turn) {
+			stream := Complete(turn, "hello")
+			for chunk := range stream.Chunks {
+				chunks = append(chunks, chunk)
+			}
+			doneErr = <-stream.Done
+		}, nil)
+		if !errors.Is(doneErr, context.DeadlineExceeded) {
+			t.Fatalf("doneErr = %v, want context.DeadlineExceeded", doneErr)
+		}
+		if len(chunks) != 1 || chunks[0] != "Error: request timed out" {
+			t.Fatalf("chunks = %q, want single timeout error", chunks)
+		}
+	})
+
+	t.Run("context canceled stays silent", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		sys.LLM = &PollyLLM{client: slowCancelClient{}}
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		ctx := mocktest.NewMockContext().WithContext(cancelCtx).WithSystem(sys)
+
+		var chunks []string
+		var doneErr error
+		core.WithConversation(ctx, "cancel", func(turn *core.Turn) {
+			stream := Complete(turn, "hello")
+			cancel()
+			for chunk := range stream.Chunks {
+				chunks = append(chunks, chunk)
+			}
+			doneErr = <-stream.Done
+		}, nil)
+		if !errors.Is(doneErr, context.Canceled) {
+			t.Fatalf("doneErr = %v, want context.Canceled", doneErr)
+		}
+		if len(chunks) != 0 {
+			t.Fatalf("canceled turn emitted %q, want silence", chunks)
+		}
+	})
+
+	t.Run("reported provider error is not duplicated", func(t *testing.T) {
+		sys := mocktest.NewMockSystem(t)
+		sys.LLM = &PollyLLM{client: errorStreamClient{err: errors.New("upstream 500")}}
+		ctx := mocktest.NewMockContext().WithSystem(sys)
+
+		var chunks []string
+		var doneErr error
+		core.WithConversation(ctx, "provider-err", func(turn *core.Turn) {
+			stream := Complete(turn, "hello")
+			for chunk := range stream.Chunks {
+				chunks = append(chunks, chunk)
+			}
+			doneErr = <-stream.Done
+		}, nil)
+		if doneErr == nil {
+			t.Fatal("expected error from provider failure")
+		}
+		if len(chunks) != 1 || chunks[0] != "Error: LLM request failed" {
+			t.Fatalf("chunks = %q, want single provider error line", chunks)
+		}
+	})
+
+	t.Run("formatTurnError uses Stopped prefix for wrapped context errors", func(t *testing.T) {
+		wrappedOverflow := errors.Join(&polly.ContextOverflowError{Window: 8192}, context.DeadlineExceeded)
+		if got := formatTurnError(wrappedOverflow); got != "Stopped: this does not fit the model's 8192-token context window" {
+			t.Fatalf("formatTurnError(wrappedOverflow) = %q", got)
+		}
+		wrappedLimit := errors.Join(&polly.ContextLimitError{EstimatedTokens: 5000, Limit: 4000}, context.DeadlineExceeded)
+		if got := formatTurnError(wrappedLimit); got != "Stopped: this needs about 5000 tokens of context and only 4000 fit" {
+			t.Fatalf("formatTurnError(wrappedLimit) = %q", got)
+		}
+	})
 }
