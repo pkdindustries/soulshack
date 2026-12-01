@@ -44,6 +44,12 @@ func (noopArtifactStore) RemoveAll(context.Context) error { return nil }
 
 // MinContext is the smallest maxcontext that fits polly's floor, one message and one tool page.
 func MinContext(cfg *config.Configuration, registry *tools.ToolRegistry) int {
+	return MinContextFor(cfg, registry, nil)
+}
+
+// MinContextFor computes MinContext using agentRegistry (when non-nil) to look up each
+// YAML agent's visible tool registry.
+func MinContextFor(cfg *config.Configuration, registry *tools.ToolRegistry, agentRegistry func(string) *tools.ToolRegistry) int {
 	var offered []tools.Tool
 	if registry != nil {
 		offered = registry.All()
@@ -57,7 +63,13 @@ func MinContext(cfg *config.Configuration, registry *tools.ToolRegistry) int {
 		if prompt == "" {
 			prompt = fmt.Sprintf(childPrompt, cfg.Server.Nick)
 		}
-		agentTools := filterAllowedTools(registry, agent.Tools)
+		reg := registry
+		if agentRegistry != nil {
+			if r := agentRegistry(agent.Name); r != nil {
+				reg = r
+			}
+		}
+		agentTools := filterAllowedTools(reg, agent.Tools)
 		floor = max(floor, contextFloorFor(prompt, agentTools, false))
 	}
 	return floor + messageFloorTokens + pageFloorTokens
@@ -65,11 +77,16 @@ func MinContext(cfg *config.Configuration, registry *tools.ToolRegistry) int {
 
 // CheckContextBudget refuses a maxcontext below MinContext. Zero means unlimited.
 func CheckContextBudget(cfg *config.Configuration, registry *tools.ToolRegistry) error {
+	return CheckContextBudgetFor(cfg, registry, nil)
+}
+
+// CheckContextBudgetFor refuses a maxcontext below MinContextFor. Zero means unlimited.
+func CheckContextBudgetFor(cfg *config.Configuration, registry *tools.ToolRegistry, agentRegistry func(string) *tools.ToolRegistry) error {
 	budget := cfg.Session.MaxContext
 	if budget <= 0 {
 		return nil
 	}
-	if least := MinContext(cfg, registry); budget < least {
+	if least := MinContextFor(cfg, registry, agentRegistry); budget < least {
 		return fmt.Errorf("maxcontext %d is below %d, the least a turn always fits in with this prompt and these tools", budget, least)
 	}
 	return nil

@@ -191,6 +191,10 @@ type Agents interface {
 // System holds the bot's singleton runtime services and coordinates mutations and shutdown.
 type System interface {
 	GetToolRegistry() *tools.ToolRegistry
+	// GetAgentToolRegistry returns the tool registry visible to a named YAML agent.
+	// When the agent loaded path-specified tools that are not on the main bot, the
+	// returned registry includes those tools without exposing them to the main bot.
+	GetAgentToolRegistry(agentName string) *tools.ToolRegistry
 	GetMemory() *memory.Memory
 	GetLLM() LLM
 	// GetAgents returns nil when subagents are disabled.

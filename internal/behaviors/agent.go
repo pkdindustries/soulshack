@@ -174,6 +174,7 @@ func (b *AgentBehavior) execute(ctx irc.ChatContextInterface, event *girc.Event)
 		PresencePenalty: b.agent.PresencePenalty,
 		Tools:           b.agent.Tools,
 		RestrictTools:  true,
+		Registry:       ctx.GetSystem().GetAgentToolRegistry(b.agent.Name),
 		Timeout:        b.agent.Timeout,
 		Memory:         b.agent.EffectiveMemory(),
 		Reply:          b.agent.EffectiveReply(),

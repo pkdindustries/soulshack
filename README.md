@@ -348,7 +348,7 @@ agents:
     description: "Summarize shared URLs"
     model: "anthropic/claude-haiku-4-5"
     prompt: "Summarize the linked page in one concise IRC line."
-    tools: ["fetch__*"]        # empty/omitted = zero tools (fail-closed)
+    tools: ["fetch__*"]        # names, globs, or tool paths; empty/omitted = zero tools (fail-closed)
     timeout: "45s"
     max_concurrent: 2          # per-agent concurrency cap (default 4)
     rate_limit: "4/10s"        # token bucket <burst>/<interval> (default 4/2s)

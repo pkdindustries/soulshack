@@ -146,8 +146,8 @@ tool:
 # Configure specialized agents that react to IRC events (privmsg, join, mode,
 # topic) and/or act as named presets for spawn_agent (when subagents: true).
 # Omitting "tools" gives an agent ZERO tools (fail-closed); allowlists support
-# exact names and path.Match globs (channel-write IRC tools and spawn_agent are
-# always excluded).
+# exact names, path.Match globs, and tool file paths (shell scripts or MCP JSON
+# configs; channel-write IRC tools and spawn_agent are always excluded).
 #
 # agents:
 #   url-watcher:

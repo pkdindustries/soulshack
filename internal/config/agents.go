@@ -70,7 +70,7 @@ type AgentConfig struct {
 	TopK            *int
 	MinP            *float64
 	PresencePenalty *float64
-	Tools           []string // explicit allowlist (names or path.Match globs); empty/omitted = ZERO tools
+	Tools           []string // explicit allowlist (tool names, path.Match globs, or tool paths); empty/omitted = ZERO tools
 	Timeout        time.Duration
 	MaxConcurrent  int
 	RateBurst      int

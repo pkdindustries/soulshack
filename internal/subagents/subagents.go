@@ -58,6 +58,9 @@ type LaunchRequest struct {
 	PresencePenalty *float64
 	Tools           []string
 	RestrictTools  bool
+	// Registry optionally overrides the parent tool registry for YAML agents that
+	// loaded path-specified tools not exposed to the main bot.
+	Registry       *tools.ToolRegistry
 	Timeout        time.Duration
 	Memory         string // "" or "scratch" (default) | "channel"
 	Reply          string // "" or "relay" (default) | "direct" | "silent"
@@ -250,6 +253,7 @@ func buildSpawnLaunchRequest(chat core.ChatContextInterface, task string, args t
 		}
 		req.Tools = slices.Clone(preset.Tools)
 		req.RestrictTools = true
+		req.Registry = sys.GetAgentToolRegistry(preset.Name)
 		req.Timeout = preset.Timeout
 		req.Memory = preset.EffectiveMemory()
 		req.Reply = preset.EffectiveReply()
@@ -301,7 +305,7 @@ func buildSpawnLaunchRequest(chat core.ChatContextInterface, task string, args t
 
 	if toolsProvided {
 		if preset != nil {
-			narrowed, err := narrowPresetTools(sys.GetToolRegistry(), *preset, reqTools)
+			narrowed, err := narrowPresetTools(req.Registry, *preset, reqTools)
 			if err != nil {
 				return LaunchRequest{}, err
 			}
@@ -599,7 +603,10 @@ func Launch(chat core.ChatContextInterface, tracker *Tracker, req LaunchRequest)
 	}
 
 	label := sanitizeLabel(req.Label)
-	registry := sys.GetToolRegistry()
+	registry := req.Registry
+	if registry == nil {
+		registry = sys.GetToolRegistry()
+	}
 	reqTools := slices.Clone(req.Tools)
 
 	// Validate requested tools synchronously before admitting or announcing to IRC.

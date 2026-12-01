@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 
 	"pkdindustries/soulshack/internal/bot"
 	"pkdindustries/soulshack/internal/config"
+	"pkdindustries/soulshack/internal/llm"
 	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
@@ -241,4 +243,167 @@ func TestExampleChatbotYAMLAndCommentedAgentsValidateCleanly(t *testing.T) {
 			t.Errorf("agent[%d].Name = %q, want %q", i, cfg.Agents[i].Name, want)
 		}
 	}
+}
+
+func writeTestShellTool(t *testing.T, dir, filename, schemaTitle string) string {
+	t.Helper()
+	p := filepath.Join(dir, filename)
+	script := `#!/bin/sh
+if [ "$1" = "--schema" ]; then
+  printf '{"title":"` + schemaTitle + `","description":"test tool","type":"object","properties":{"url":{"type":"string"}}}\n'
+  exit 0
+fi
+printf 'ok\n'
+`
+	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestNewSystemResolvesAgentToolPaths(t *testing.T) {
+	dir := t.TempDir()
+	sharedTool := writeTestShellTool(t, dir, "urltool", "url_summary")
+	privateTool := writeTestShellTool(t, dir, "secret_fetcher.sh", "fetch_secret")
+	symlinkTool := filepath.Join(dir, "urltool-link")
+	if err := os.Symlink(sharedTool, symlinkTool); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("reuses tool already loaded in bot.tool including via symlink or cleaned path", func(t *testing.T) {
+		cfg := mocktest.DefaultTestConfig()
+		cfg.Bot.Sandbox = false
+		cfg.Bot.Tools = []string{sharedTool}
+		cfg.Agents = []config.AgentConfig{
+			{
+				Name:  "url-watcher",
+				Tools: []string{sharedTool},
+			},
+			{
+				Name:  "url-watcher-symlink",
+				Tools: []string{symlinkTool},
+			},
+			{
+				Name:  "url-watcher-unclean",
+				Tools: []string{filepath.Join(dir, ".", "urltool")},
+			},
+		}
+
+		sys, err := bot.NewSystem(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+		live := sys.GetConfig()
+		for _, name := range []string{"url-watcher", "url-watcher-symlink", "url-watcher-unclean"} {
+			agent, ok := live.AgentByName(name)
+			if !ok {
+				t.Fatalf("missing agent %q", name)
+			}
+			if !slices.Equal(agent.Tools, []string{"urltool__url_summary"}) {
+				t.Fatalf("agent %q tools = %v, want [urltool__url_summary]", name, agent.Tools)
+			}
+			reg := sys.GetAgentToolRegistry(name)
+			if err := llm.ValidateSubagentToolsRestricted(reg, agent.Tools, true); err != nil {
+				t.Fatalf("ValidateSubagentToolsRestricted(%q): %v", name, err)
+			}
+			if reg != sys.GetToolRegistry() {
+				t.Fatalf("agent %q unexpectedly allocated a separate agent registry", name)
+			}
+		}
+	})
+
+	t.Run("loads agent-only tool paths without exposing them to main bot or other agents", func(t *testing.T) {
+		cfg := mocktest.DefaultTestConfig()
+		cfg.Bot.Sandbox = false
+		cfg.Bot.Tools = []string{sharedTool}
+		cfg.Agents = []config.AgentConfig{
+			{
+				Name:  "private-agent",
+				Tools: []string{privateTool},
+			},
+			{
+				Name:  "second-private-agent",
+				Tools: []string{privateTool, sharedTool},
+			},
+			{
+				Name:  "wildcard-agent",
+				Tools: []string{"*"},
+			},
+		}
+
+		sys, err := bot.NewSystem(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+		// Main bot must not see the agent-only tool.
+		if _, ok := sys.GetToolRegistry().Get("secret_fetcher__fetch_secret"); ok {
+			t.Fatal("agent-only tool leaked into main bot ToolRegistry")
+		}
+		if _, ok := sys.GetToolRegistry().Get("urltool__url_summary"); !ok {
+			t.Fatal("bot tool missing from main ToolRegistry")
+		}
+
+		// private-agent gets its resolved tool and can validate against its agent registry.
+		live := sys.GetConfig()
+		priv, ok := live.AgentByName("private-agent")
+		if !ok {
+			t.Fatal("missing private-agent")
+		}
+		if !slices.Equal(priv.Tools, []string{"secret_fetcher__fetch_secret"}) {
+			t.Fatalf("private-agent tools = %v, want [secret_fetcher__fetch_secret]", priv.Tools)
+		}
+		if err := llm.ValidateSubagentToolsRestricted(sys.GetAgentToolRegistry("private-agent"), priv.Tools, true); err != nil {
+			t.Fatalf("private-agent validation failed: %v", err)
+		}
+
+		// second-private-agent gets both the shared agent-only tool and the bot tool.
+		second, ok := live.AgentByName("second-private-agent")
+		if !ok {
+			t.Fatal("missing second-private-agent")
+		}
+		if !slices.Equal(second.Tools, []string{"secret_fetcher__fetch_secret", "urltool__url_summary"}) {
+			t.Fatalf("second-private-agent tools = %v", second.Tools)
+		}
+		if err := llm.ValidateSubagentToolsRestricted(sys.GetAgentToolRegistry("second-private-agent"), second.Tools, true); err != nil {
+			t.Fatalf("second-private-agent validation failed: %v", err)
+		}
+
+		// wildcard-agent did not declare any agent-only path, so it only sees the main bot registry.
+		if reg := sys.GetAgentToolRegistry("wildcard-agent"); reg != sys.GetToolRegistry() {
+			t.Fatal("wildcard-agent should use main bot registry and not inherit another agent's private tools")
+		}
+	})
+
+	t.Run("missing agent tool path fails closed on validation", func(t *testing.T) {
+		missing := filepath.Join(dir, "does-not-exist")
+		cfg := mocktest.DefaultTestConfig()
+		cfg.Bot.Sandbox = false
+		cfg.Agents = []config.AgentConfig{
+			{
+				Name:  "broken-agent",
+				Tools: []string{missing},
+			},
+		}
+
+		sys, err := bot.NewSystem(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sys.Close(t.Context()) })
+
+		broken, ok := sys.GetConfig().AgentByName("broken-agent")
+		if !ok {
+			t.Fatal("missing broken-agent")
+		}
+		if !slices.Equal(broken.Tools, []string{missing}) {
+			t.Fatalf("broken-agent tools = %v, want [%s]", broken.Tools, missing)
+		}
+		if err := llm.ValidateSubagentToolsRestricted(sys.GetAgentToolRegistry("broken-agent"), broken.Tools, true); err == nil {
+			t.Fatal("expected broken agent tool path to fail validation")
+		}
+	})
 }

@@ -42,7 +42,7 @@ func (c *SetCommand) Execute(turn core.ChatContextInterface) {
 		if err := field.setter(candidate, value); err != nil {
 			return err
 		}
-		if err := llm.CheckContextBudget(candidate, system.GetToolRegistry()); err != nil {
+		if err := llm.CheckContextBudgetFor(candidate, system.GetToolRegistry(), system.GetAgentToolRegistry); err != nil {
 			return err
 		}
 		if field.apply != nil {

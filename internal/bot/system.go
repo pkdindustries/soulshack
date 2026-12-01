@@ -26,13 +26,15 @@ type llmHolder struct {
 }
 
 type SystemImpl struct {
-	Memory *memory.Memory
-	Tools  *tools.ToolRegistry
-	Config *config.Store
-	Agents core.Agents
-	llm    atomic.Pointer[llmHolder]
+	Memory     *memory.Memory
+	Tools      *tools.ToolRegistry
+	AgentTools *tools.ToolRegistry
+	Config     *config.Store
+	Agents     core.Agents
+	llm        atomic.Pointer[llmHolder]
 
-	toolMu sync.Mutex
+	agentPrivateTools map[string]bool
+	toolMu            sync.Mutex
 
 	lifeMu    sync.Mutex
 	runCtx    context.Context
@@ -93,7 +95,9 @@ func (s *SystemImpl) AddTool(spec string, check func(*config.Configuration, *too
 	}
 	defer s.wg.Done()
 	if check == nil {
-		check = llm.CheckContextBudget
+		check = func(cfg *config.Configuration, reg *tools.ToolRegistry) error {
+			return llm.CheckContextBudgetFor(cfg, reg, s.GetAgentToolRegistry)
+		}
 	}
 	return core.AddToolWithStore(&s.toolMu, s.Tools, s.Config, spec, check)
 }
@@ -107,6 +111,13 @@ func (s *SystemImpl) RemoveTool(pattern string) ([]string, bool, string) {
 }
 
 func (s *SystemImpl) GetToolRegistry() *tools.ToolRegistry {
+	return s.Tools
+}
+
+func (s *SystemImpl) GetAgentToolRegistry(agentName string) *tools.ToolRegistry {
+	if s.AgentTools != nil && s.agentPrivateTools[strings.ToLower(strings.TrimSpace(agentName))] {
+		return s.AgentTools
+	}
 	return s.Tools
 }
 
@@ -178,17 +189,25 @@ func (s *SystemImpl) Close(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("shutdown timed out waiting for background tasks: %w", ctx.Err()))
 		}
 
-		if s.Tools != nil {
+		closeRegistries := func() {
+			if s.AgentTools != nil {
+				if err := s.AgentTools.Close(); err != nil {
+					errs = append(errs, fmt.Errorf("close agent tools: %w", err))
+				}
+			}
+			if s.Tools != nil {
+				if err := s.Tools.Close(); err != nil {
+					errs = append(errs, fmt.Errorf("close tools: %w", err))
+				}
+			}
+		}
+		if s.Tools != nil || s.AgentTools != nil {
 			if !timedOut {
 				s.toolMu.Lock()
-				if err := s.Tools.Close(); err != nil {
-					errs = append(errs, fmt.Errorf("close tools: %w", err))
-				}
+				closeRegistries()
 				s.toolMu.Unlock()
 			} else if s.toolMu.TryLock() {
-				if err := s.Tools.Close(); err != nil {
-					errs = append(errs, fmt.Errorf("close tools: %w", err))
-				}
+				closeRegistries()
 				s.toolMu.Unlock()
 			}
 		}
@@ -292,31 +311,49 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 	}
 
 	// Load all tools from configuration (polly now handles native, shell, and MCP tools)
+	resolved := c.Clone()
+	loadedSpecs := make(map[string]loadedSpec, len(resolved.Bot.Tools))
+	failedSpecs := make(map[string]bool)
 	toolErrors := 0
-	if len(c.Bot.Tools) > 0 {
-		for _, toolSpec := range c.Bot.Tools {
-			if _, err := s.Tools.LoadToolAuto(toolSpec); err != nil {
+	if len(resolved.Bot.Tools) > 0 {
+		for _, toolSpec := range resolved.Bot.Tools {
+			res, err := loadToolSpec(s.Tools, toolSpec)
+			if err != nil {
 				slog.Warn("tool_load_failed", "tool", toolSpec, "error", err)
+				recordFailedSpec(failedSpecs, toolSpec)
 				toolErrors++
 				continue
 			}
+			recordLoadedSpec(loadedSpecs, toolSpec, res, false)
 		}
 	}
 
-	// Fail fast on a maxcontext that can't fit the prompt and tools.
-	if err := llm.CheckContextBudget(c, s.Tools); err != nil {
+	if len(resolved.Agents) > 0 {
+		toolErrors += s.resolveAgentTools(resolved.Agents, loadedSpecs, failedSpecs)
+		s.Config = config.NewStore(resolved)
+	}
+
+	closeStartupRegistries := func() {
+		if s.AgentTools != nil {
+			_ = s.AgentTools.Close()
+		}
 		_ = s.Tools.Close()
+	}
+
+	// Fail fast on a maxcontext that can't fit the prompt and tools.
+	if err := llm.CheckContextBudgetFor(resolved, s.Tools, s.GetAgentToolRegistry); err != nil {
+		closeStartupRegistries()
 		runCancel()
 		return nil, err
 	}
 
 	mem, err := memory.New(memory.Config{
-		Budget: c.Session.MaxContext,
-		TTL:    c.Session.TTL,
-		Path:   c.Session.Path,
+		Budget: resolved.Session.MaxContext,
+		TTL:    resolved.Session.TTL,
+		Path:   resolved.Session.Path,
 	})
 	if err != nil {
-		_ = s.Tools.Close()
+		closeStartupRegistries()
 		runCancel()
 		return nil, err
 	}

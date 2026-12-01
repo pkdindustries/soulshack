@@ -139,7 +139,7 @@ func Run(ctx context.Context, cfg *config.Configuration) error {
 		}
 	}()
 
-	behaviorRegistry := newBehaviorRegistry(sys, cfg)
+	behaviorRegistry := newBehaviorRegistry(sys, sys.GetConfig())
 	ircClient := newIRCClient(cfg)
 
 	return runWithIRCClient(ctx, sys, ircClient, behaviorRegistry, defaultReconnectPolicy())

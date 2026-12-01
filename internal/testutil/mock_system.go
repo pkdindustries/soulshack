@@ -107,10 +107,11 @@ var _ core.LLM = (*MockLLM)(nil)
 
 // MockSystem implements core.System for testing.
 type MockSystem struct {
-	mu           sync.Mutex
-	toolMu       sync.Mutex
-	ToolRegistry *tools.ToolRegistry
-	Memory       *memory.Memory
+	mu                sync.Mutex
+	toolMu            sync.Mutex
+	ToolRegistry      *tools.ToolRegistry
+	AgentToolRegistry *tools.ToolRegistry
+	Memory            *memory.Memory
 	Config       *config.Store
 	LLM          core.LLM
 	// Agents is nil unless a test enables subagents.
@@ -184,6 +185,16 @@ func (m *MockSystem) LastAPIConfig() config.APIConfig {
 func (m *MockSystem) GetToolRegistry() *tools.ToolRegistry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.ToolRegistry
+}
+
+// GetAgentToolRegistry implements core.System.
+func (m *MockSystem) GetAgentToolRegistry(_ string) *tools.ToolRegistry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.AgentToolRegistry != nil {
+		return m.AgentToolRegistry
+	}
 	return m.ToolRegistry
 }
 
@@ -297,6 +308,14 @@ func (m *MockSystem) Close(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("shutdown timed out waiting for background tasks: %w", ctx.Err()))
 		}
 
+		m.mu.Lock()
+		agentReg := m.AgentToolRegistry
+		m.mu.Unlock()
+		if agentReg != nil {
+			if err := agentReg.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if reg := m.GetToolRegistry(); reg != nil {
 			if err := reg.Close(); err != nil {
 				errs = append(errs, err)
