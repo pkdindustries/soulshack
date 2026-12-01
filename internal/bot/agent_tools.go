@@ -10,7 +10,6 @@ import (
 	"github.com/alexschlessinger/pollytool/tools"
 
 	"pkdindustries/soulshack/internal/config"
-	"pkdindustries/soulshack/internal/core"
 )
 
 type loadedSpec struct {
@@ -20,7 +19,7 @@ type loadedSpec struct {
 
 // loadToolSpec loads a tool spec the same way /tools add does.
 func loadToolSpec(registry *tools.ToolRegistry, spec string) (tools.LoadResult, error) {
-	return core.LoadToolSpec(registry, spec)
+	return registry.LoadToolAuto(spec)
 }
 
 func loadResultToolNames(res tools.LoadResult) []string {

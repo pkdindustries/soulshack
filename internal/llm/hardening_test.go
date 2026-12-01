@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/alexschlessinger/pollytool/artifacts"
 	polly "github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/subagent"
@@ -377,8 +376,7 @@ func TestCallbackHandlerOnErrorSanitizesAndSuppressesCancel(t *testing.T) {
 
 	collect := func(err error) []string {
 		ch := make(chan string, 10)
-		h := newCallbackHandler(turn, turn.NewChunkWriter(ch), turn.GetConfig())
-		h.onError(err)
+		reportTurnError(turn, turn.NewChunkWriter(ch), err)
 		close(ch)
 		var out []string
 		for s := range ch {
@@ -450,18 +448,5 @@ func TestTruncatePreviewUTF8Safe(t *testing.T) {
 				t.Fatalf("preview body %d bytes exceeds max %d", len(body), tc.maxBytes)
 			}
 		})
-	}
-}
-
-func TestNoopArtifactStoreDoesNotPanic(t *testing.T) {
-	var store noopArtifactStore
-	if _, err := store.Put(context.Background(), artifacts.Blob{}); err == nil {
-		t.Fatal("expected Put error from noopArtifactStore")
-	}
-	if _, err := store.Open(context.Background(), "sha256:0"); err == nil {
-		t.Fatal("expected Open error from noopArtifactStore")
-	}
-	if err := store.RemoveAll(context.Background()); err != nil {
-		t.Fatalf("unexpected RemoveAll error: %v", err)
 	}
 }

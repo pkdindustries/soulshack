@@ -198,15 +198,14 @@ func TestPollyLLM_LogsSamplingAdaptation(t *testing.T) {
 	}
 }
 
-func TestOllamaZeroMaxTokensUsesUnlimitedSentinel(t *testing.T) {
+func TestZeroMaxTokensPassesProviderDefaultThrough(t *testing.T) {
 	t.Run("NewCompletionRequest", func(t *testing.T) {
 		for _, tc := range []struct {
 			model     string
 			maxTokens int
 			want      int
 		}{
-			{"ollama/qwen3", 0, -1},
-			{"Ollama/Llama3", 0, -1},
+			{"ollama/qwen3", 0, 0},
 			{"ollama/qwen3", 512, 512},
 			{"openai/gpt-4o", 0, 0},
 			{"anthropic/claude-sonnet-4-5", 0, 0},
@@ -221,7 +220,7 @@ func TestOllamaZeroMaxTokensUsesUnlimitedSentinel(t *testing.T) {
 		}
 	})
 
-	t.Run("RunSubagent resolves against effective child model", func(t *testing.T) {
+	t.Run("RunSubagent preserves zero and explicit max_tokens", func(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			parentModel string
@@ -230,9 +229,8 @@ func TestOllamaZeroMaxTokensUsesUnlimitedSentinel(t *testing.T) {
 			childMax    int
 			want        int
 		}{
-			{"openai parent -> ollama child with 0", "openai/gpt-4o", 0, "ollama/qwen3", 0, -1},
+			{"openai parent -> ollama child with 0", "openai/gpt-4o", 0, "ollama/qwen3", 0, 0},
 			{"ollama parent -> openai child with 0", "ollama/qwen3", 0, "openai/gpt-4o", 0, 0},
-			{"ollama parent -> inherited ollama child with 0", "Ollama/Qwen3", 0, "", 0, -1},
 			{"ollama parent -> ollama child explicit positive", "ollama/qwen3", 0, "ollama/qwen3", 256, 256},
 			{"ollama parent positive -> inherited", "ollama/qwen3", 1024, "", 0, 1024},
 		} {

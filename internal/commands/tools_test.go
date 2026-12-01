@@ -359,9 +359,9 @@ func TestToolsCommand_MCPReloadPreservesClientLifecycle(t *testing.T) {
 				WithArgs("/tools", "add", configPath)
 			(&ToolsCommand{}).Execute(ctx.Turn())
 
-			prefix, wantClosed := "Added:", int32(2) // trial and replaced original
+			prefix, wantClosed := "Added:", int32(1) // replaced original (staged once, committed in place)
 			if rejected {
-				prefix, wantClosed = "Not added:", 1 // trial only
+				prefix, wantClosed = "Not added:", 1 // rejected staged client only
 			}
 			if !strings.HasPrefix(ctx.LastReply(), prefix) {
 				t.Fatalf("reply = %q, want %q", ctx.LastReply(), prefix)

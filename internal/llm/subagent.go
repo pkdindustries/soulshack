@@ -89,7 +89,7 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 		agentCfg.Builtins = []string{}
 	} else {
 		agentCfg.ArtifactStore = spec.Artifacts
-		agentCfg.Builtins = readOnlyBuiltins()
+		agentCfg.Builtins = llm.ReadOnlyBuiltinNames()
 	}
 
 	agent := CreateAgent(p.client, registry, agentCfg)
@@ -118,19 +118,15 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 		resolvedModel = model
 	}
 
-	share := messageShare(cfg.Session.MaxContext, contextFloorWith(prompt, offeredTools, includeBuiltins, resolvedModel, ""))
-	task, err := boundMessageFor(ctx, spec.Artifacts, messages.ChatMessage{Role: messages.MessageRoleUser, Content: spec.Task}, share, includeBuiltins)
+	share := messageShare(cfg.Session.MaxContext, contextFloorForRegistry(registry, prompt, includeBuiltins, disableTools, resolvedModel))
+	task, err := llm.BoundMessage(ctx, spec.Artifacts, messages.ChatMessage{Role: messages.MessageRoleUser, Content: spec.Task}, share, includeBuiltins)
 	if err != nil {
 		return core.SubagentResult{}, err
 	}
 
 	reqMsgs := make([]messages.ChatMessage, 0, len(spec.History)+2)
 	reqMsgs = append(reqMsgs, messages.ChatMessage{Role: messages.MessageRoleSystem, Content: prompt})
-	history := spec.History
-	if disableTools {
-		history = zeroToolView(history)
-	}
-	reqMsgs = append(reqMsgs, history...)
+	reqMsgs = append(reqMsgs, spec.History...)
 	reqMsgs = append(reqMsgs, task)
 
 	req := NewCompletionRequest(cfg, reqMsgs, cfg.Session.MaxContext, offeredTools)
@@ -160,7 +156,7 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 	if spec.MaxTokens > 0 {
 		maxTokens = spec.MaxTokens
 	}
-	req.MaxTokens = effectiveMaxTokens(req.Model, maxTokens)
+	req.MaxTokens = maxTokens
 	if spec.Temperature != nil {
 		if err := config.ValidateTemperature(float64(*spec.Temperature)); err != nil {
 			return core.SubagentResult{}, fmt.Errorf("invalid subagent temperature: %w", err)
@@ -348,14 +344,13 @@ func childRegistryRestricted(parent *tools.ToolRegistry, allow []string, restric
 		allowedTools = append(allowedTools, tool)
 	}
 
-	snapshot := tools.NewToolRegistry(allowedTools)
-	release := func() { _ = snapshot.Close() }
+	derived, release := derivedExactView(parent, allowedTools)
 
 	if len(allow) > 0 {
-		if err := subagent.CheckChildTools(allow, snapshot, []string{}); err != nil {
+		if err := subagent.CheckChildTools(allow, derived, []string{}); err != nil {
 			release()
 			return nil, false, nil, err
 		}
 	}
-	return snapshot, false, release, nil
+	return derived, false, release, nil
 }

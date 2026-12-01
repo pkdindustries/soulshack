@@ -145,8 +145,12 @@ func TestHideLaunchEnvSubprocessHelper(t *testing.T) {
 		out, psErr := exec.Command("ps", "eww", "-p", strconv.Itoa(os.Getpid())).Output()
 		if psErr == nil {
 			res.LaunchCheck = "ps"
-			if strings.Contains(strings.ToUpper(string(out)), "SOULSHACK_") {
-				res.LaunchHasKey = true
+			for _, field := range strings.Fields(string(out)) {
+				if name, _, ok := strings.Cut(field, "="); ok && isSoulshackEnvName(name) {
+					res.LaunchHasKey = true
+					res.LaunchCheck = "ps:" + name
+					break
+				}
 			}
 		}
 	}
@@ -156,12 +160,10 @@ func TestHideLaunchEnvSubprocessHelper(t *testing.T) {
 
 func cleanBaseEnv() []string {
 	var env []string
-	for _, entry := range os.Environ() {
-		name, _, _ := strings.Cut(entry, "=")
-		if isSoulshackEnvName(name) || name == envHandoffVar || strings.HasPrefix(name, "REEXEC_TEST_") {
-			continue
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "GORACE"} {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
 		}
-		env = append(env, entry)
 	}
 	return env
 }

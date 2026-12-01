@@ -421,7 +421,7 @@ Soulshack ships with hardened defaults:
 
 **Requirements**: `sandbox-exec` on macOS; on Linux a root-owned, regular `/usr/bin/bwrap` (bubblewrap) — a `bwrap` elsewhere on `PATH` or a symlink is not accepted.
 
-**Platforms without a backend**: Windows has no sandbox backend, and NixOS cannot provide `/usr/bin/bwrap` as a regular root-owned file, so on both the default `--sandbox=true` stops startup. Pass `--sandbox=false` there (tools then run unsandboxed, so rely on other isolation).
+**Platforms without a backend**: Windows (and non-macOS/Linux platforms such as FreeBSD) have no sandbox backend, so the default `--sandbox=true` stops startup; pass `--sandbox=false` there (tools then run unsandboxed, so rely on other isolation). On Linux, bubblewrap is accepted at `/usr/bin/bwrap` or, on NixOS, `/run/current-system/sw/bin/bwrap` (resolved strictly through root-owned directories and symlinks).
 
 **Default policy** (applied to every sandboxed tool):
 

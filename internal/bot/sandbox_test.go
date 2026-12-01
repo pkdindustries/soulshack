@@ -279,9 +279,12 @@ func TestSandboxSetupHintIsPlatformSpecific(t *testing.T) {
 		"freebsd": "no sandbox backend on freebsd",
 		"openbsd": "no sandbox backend on openbsd",
 	} {
-		hint := sandboxSetupHint(goos)
+		hint := sandboxSetupHint(nil, goos)
 		if !strings.Contains(hint, want) || !strings.Contains(hint, "--sandbox=false") {
-			t.Errorf("sandboxSetupHint(%q) = %q, want %q and the --sandbox=false opt-out", goos, hint, want)
+			t.Errorf("sandboxSetupHint(nil, %q) = %q, want %q and the --sandbox=false opt-out", goos, hint, want)
 		}
+	}
+	if hint := sandboxSetupHint(sandbox.ErrUnsupportedPlatform, "plan9"); !strings.Contains(hint, "no sandbox backend on plan9") || !strings.Contains(hint, "--sandbox=false") {
+		t.Errorf("sandboxSetupHint(ErrUnsupportedPlatform, plan9) = %q", hint)
 	}
 }

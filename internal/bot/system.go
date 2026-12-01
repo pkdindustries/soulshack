@@ -256,13 +256,19 @@ func scrubSoulshackEnv() []string {
 	return scrubbed
 }
 
-// sandboxSetupHint tells the operator how to satisfy or opt out of the default sandbox on goos.
-func sandboxSetupHint(goos string) string {
+// sandboxSetupHint tells the operator how to satisfy or opt out of the default sandbox.
+func sandboxSetupHint(err error, goos string) string {
+	if errors.Is(err, sandbox.ErrUnsupportedPlatform) {
+		if goos == "windows" {
+			return "there is no sandbox backend on Windows; pass --sandbox=false to run tools unsandboxed"
+		}
+		return fmt.Sprintf("there is no sandbox backend on %s; pass --sandbox=false to run tools unsandboxed", goos)
+	}
 	switch goos {
 	case "darwin":
 		return "install the platform sandbox backend or pass --sandbox=false to run tools unsandboxed"
 	case "linux":
-		return "the Linux backend needs a root-owned regular /usr/bin/bwrap (bubblewrap), which NixOS and some minimal images cannot provide; install it or pass --sandbox=false to run tools unsandboxed"
+		return "the Linux backend needs bubblewrap at /usr/bin/bwrap (or /run/current-system/sw/bin/bwrap on NixOS); install it or pass --sandbox=false to run tools unsandboxed"
 	case "windows":
 		return "there is no sandbox backend on Windows; pass --sandbox=false to run tools unsandboxed"
 	default:
@@ -282,13 +288,13 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 	}
 
 	// Optionally enable platform sandboxing for shell/bash/MCP tools.
-	regOpts := []tools.RegistryOption{tools.WithNativeTools()}
+	regOpts := []tools.RegistryOption{tools.WithNativeToolsOptIn()}
 	if c.Bot.Sandbox {
 		baseCfg := sandbox.DefaultConfig()
 		sb, err := newSandbox(baseCfg)
 		if err != nil {
 			runCancel()
-			return nil, fmt.Errorf("initialize sandbox: %w (%s)", err, sandboxSetupHint(runtime.GOOS))
+			return nil, fmt.Errorf("initialize sandbox: %w (%s)", err, sandboxSetupHint(err, runtime.GOOS))
 		}
 		if err := probeSandbox(sb); err != nil {
 			runCancel()
@@ -300,8 +306,6 @@ func NewSystem(c *config.Configuration) (core.System, error) {
 		regOpts = append(regOpts, tools.WithUnsafeNoSandbox())
 	}
 	s.Tools = tools.NewToolRegistry([]tools.Tool{}, regOpts...)
-	// WithNativeTools auto-registers view_image; remove it so all native tools are opt-in via --tool.
-	s.Tools.Remove("view_image")
 
 	// Register native IRC tools with polly's registry (opt-in via --tool)
 	irc.RegisterIRCTools(s.Tools)

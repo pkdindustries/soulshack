@@ -23,7 +23,7 @@ func TestMinContextGrowsWithPromptAndTools(t *testing.T) {
 	cfg := mocktest.DefaultTestConfig()
 	registry := tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox())
 	base := MinContext(cfg, registry)
-	if base <= messageFloorTokens+pageFloorTokens {
+	if base <= messageFloorTokens+polly.MinToolPageTokens {
 		t.Fatalf("minimum %d leaves out polly's floor for the prompt and tools", base)
 	}
 
@@ -65,8 +65,8 @@ func TestContextFloorMatchesWhatPollyCharges(t *testing.T) {
 		t.Fatal(err)
 	}
 	charged := resp.Projection.RequestEstimatedTokens - messages.EstimateMessageTokens(question)
-	if floor := contextFloor(prompt, sys.ToolRegistry.All()); abs(charged-floor) > 8 {
-		t.Fatalf("polly charges %d for the prompt and tools, contextFloor estimates %d", charged, floor)
+	if floor := contextFloorForRegistry(sys.ToolRegistry, prompt, true, false, ""); abs(charged-floor) > 8 {
+		t.Fatalf("polly charges %d for the prompt and tools, contextFloorForRegistry estimates %d", charged, floor)
 	}
 }
 
@@ -92,10 +92,10 @@ func TestCheckContextBudget(t *testing.T) {
 
 func TestMessageShare(t *testing.T) {
 	const floor = 3000
-	least := floor + messageFloorTokens + pageFloorTokens
+	least := floor + messageFloorTokens + polly.MinToolPageTokens
 	for name, tc := range map[string]struct{ budget, want int }{
-		"unlimited":      {0, inlineCeilingTokens},
-		"huge":           {1_000_000, inlineCeilingTokens},
+		"unlimited":      {0, polly.DefaultInlineToolResultTokens},
+		"huge":           {1_000_000, polly.DefaultInlineToolResultTokens},
 		"at the minimum": {least, messageFloorTokens},
 		"below it":       {least - 500, messageFloorTokens},
 		"in between":     {floor + 8000, 4000},
@@ -123,7 +123,7 @@ func TestBoundMessageStoresWhatExceedsItsShare(t *testing.T) {
 		"no store":      {false, 1000, long, false},
 		"long":          {true, 1000, long, true},
 		"at the floor":  {true, messageFloorTokens, long, true},
-		"under ceiling": {true, inlineCeilingTokens, long, false},
+		"under ceiling": {true, polly.DefaultInlineToolResultTokens, long, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := store
@@ -429,9 +429,9 @@ func TestContextFloorWithModelAndSandboxMatchesPolly(t *testing.T) {
 	}, sandbox.DefaultConfig()))
 	defer reg.Close()
 
-	sbCtx := sandboxContextOf(reg)
-	if sbCtx == "" {
-		t.Fatal("expected non-empty sandbox context from sandboxed registry")
+	sbCtx, err := reg.SandboxContext()
+	if err != nil || sbCtx == "" {
+		t.Fatalf("expected non-empty sandbox context from sandboxed registry, got %q (%v)", sbCtx, err)
 	}
 
 	const prompt = "You are a bot. Be terse."
@@ -451,20 +451,21 @@ func TestContextFloorWithModelAndSandboxMatchesPolly(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	plainReg := tools.NewToolRegistry(reg.All())
+	defer plainReg.Close()
+
 	charged := resp.Projection.RequestEstimatedTokens - messages.EstimateMessageTokens(question)
-	withCtx := contextFloorWith(prompt, reg.All(), true, model, sbCtx)
-	withoutCtx := contextFloor(prompt, reg.All())
+	withCtx := contextFloorForRegistry(reg, prompt, true, false, model)
+	withoutCtx := contextFloorForRegistry(plainReg, prompt, true, false, "")
 	if withCtx <= withoutCtx {
-		t.Fatalf("contextFloorWith (%d) did not exceed plain contextFloor (%d)", withCtx, withoutCtx)
+		t.Fatalf("contextFloorForRegistry with model+sandbox (%d) did not exceed plain (%d)", withCtx, withoutCtx)
 	}
 	if abs(charged-withCtx) > 8 {
-		t.Fatalf("polly charges %d with model+sandbox, contextFloorWith estimates %d", charged, withCtx)
+		t.Fatalf("polly charges %d with model+sandbox, contextFloorForRegistry estimates %d", charged, withCtx)
 	}
 
 	cfg := mocktest.DefaultTestConfig()
 	cfg.Model.Model = model
-	plainReg := tools.NewToolRegistry(reg.All())
-	defer plainReg.Close()
 	if MinContext(cfg, reg) <= MinContext(cfg, plainReg) {
 		t.Fatalf("MinContext did not grow with sandbox context: sandboxed=%d plain=%d", MinContext(cfg, reg), MinContext(cfg, plainReg))
 	}
@@ -634,7 +635,7 @@ func TestRelayAndStorageBounding(t *testing.T) {
 			if tokens := messages.EstimateMessageTokens(bounded); tokens > messageFloorTokens {
 				t.Fatalf("BoundForStorage message is %d tokens, exceeds main-turn floor share %d", tokens, messageFloorTokens)
 			}
-			if !strings.Contains(bounded.Content, "Use read_artifact to read it in full.") {
+			if !strings.Contains(bounded.Content, polly.BuiltinReadArtifact) {
 				t.Fatalf("BoundForStorage receipt missing read_artifact hint: %q", bounded.Content)
 			}
 			if len(bounded.Parts) != 1 || bounded.Parts[0].Artifact == nil {

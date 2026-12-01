@@ -266,11 +266,13 @@ func TestCompleteWithAllowedToolsFailClosedAndAllowlist(t *testing.T) {
 func TestContextFloorForRespectsOfferedToolsAndBuiltins(t *testing.T) {
 	const prompt = "Be concise."
 	lookup := &tools.Func{Name: "lookup", Desc: strings.Repeat("looks something up. ", 40)}
+	oneToolReg := tools.NewToolRegistry([]tools.Tool{lookup})
+	defer oneToolReg.Close()
 
-	noToolsNoBuiltins := contextFloorFor(prompt, nil, false)
-	noToolsWithBuiltins := contextFloorFor(prompt, nil, true)
-	oneToolNoBuiltins := contextFloorFor(prompt, []tools.Tool{lookup}, false)
-	oneToolWithBuiltins := contextFloorFor(prompt, []tools.Tool{lookup}, true)
+	noToolsNoBuiltins := contextFloorForRegistry(nil, prompt, false, true, "")
+	noToolsWithBuiltins := contextFloorForRegistry(nil, prompt, true, false, "")
+	oneToolNoBuiltins := contextFloorForRegistry(oneToolReg, prompt, false, false, "")
+	oneToolWithBuiltins := contextFloorForRegistry(oneToolReg, prompt, true, false, "")
 
 	if noToolsNoBuiltins >= noToolsWithBuiltins {
 		t.Fatalf("zero-tool floor (%d) should be strictly less than built-ins floor (%d)", noToolsNoBuiltins, noToolsWithBuiltins)

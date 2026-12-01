@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/alexschlessinger/pollytool/llm"
@@ -111,7 +110,7 @@ func (p *PollyLLM) chatCompletionStream(
 			agentCfg.Builtins = []string{}
 		} else {
 			agentCfg.ArtifactStore = turn.Conversation.Artifacts()
-			agentCfg.Builtins = readOnlyBuiltins()
+			agentCfg.Builtins = llm.ReadOnlyBuiltinNames()
 		}
 
 		agent := CreateAgent(p.client, registry, agentCfg)
@@ -131,17 +130,7 @@ func (p *PollyLLM) chatCompletionStream(
 			}
 		}
 		if runErr != nil {
-			if errors.Is(runErr, context.Canceled) {
-				loggerFor(turn).Info("agent_canceled")
-			} else {
-				loggerFor(turn).Error("agent_error", "error", runErr.Error())
-				// polly returns context errors (a turn past its apitimeout) without
-				// calling OnError; the channel is still owed its error line.
-				if !cb.reported.Load() {
-					framer.Write(formatTurnError(runErr))
-					framer.Flush()
-				}
-			}
+			reportTurnError(turn, framer, runErr)
 			return
 		}
 		// Compacted is sticky: once summarized, later requests keep the summary.
@@ -255,9 +244,6 @@ type callbackHandler struct {
 	reasoningStart   time.Time
 	lastThinkingTime time.Time
 	toolCount        int
-	// reported is set once onError has handled the run's error, so the caller
-	// does not post a second line for it.
-	reported atomic.Bool
 }
 
 func newCallbackHandler(turn *core.Turn, framer core.ChunkWriter, cfg *config.Configuration) *callbackHandler {
@@ -285,7 +271,6 @@ func (h *callbackHandler) build() *llm.AgentCallbacks {
 		OnToolStart:  h.onToolStart,
 		OnToolEnd:    h.onToolEnd,
 		OnComplete:   h.onComplete,
-		OnError:      h.onError,
 	}
 }
 
@@ -415,14 +400,14 @@ func formatTurnError(err error) string {
 	return "Error: " + SanitizeError(err)
 }
 
-func (h *callbackHandler) onError(err error) {
-	h.reported.Store(true)
+func reportTurnError(turn *core.Turn, framer core.ChunkWriter, err error) {
 	if errors.Is(err, context.Canceled) {
-		loggerFor(h.turn).Info("stream_canceled")
+		loggerFor(turn).Info("agent_canceled")
 		return
 	}
-	loggerFor(h.turn).Error("stream_error", "error", err.Error())
-	h.framer.Write(formatTurnError(err))
+	loggerFor(turn).Error("agent_error", "error", err.Error())
+	framer.Write(formatTurnError(err))
+	framer.Flush()
 }
 
 // CreateAgent builds an agent over the caller-owned registry. Polly's read-only builtins
@@ -432,23 +417,16 @@ func CreateAgent(client llm.LLM, registry *tools.ToolRegistry, config llm.AgentC
 	if config.ArtifactStore == nil || config.DisableTools {
 		config.Builtins = []string{}
 	} else if config.Builtins == nil {
-		config.Builtins = readOnlyBuiltins()
+		config.Builtins = llm.ReadOnlyBuiltinNames()
 	}
 	return llm.NewAgent(client, registry, config)
 }
 
-// readOnlyBuiltins lists the polly built-ins soulshack installs when artifacts are enabled.
-// restore_artifact writes to the host filesystem, so soulshack omits it on every turn
-// (main turns, restricted/withheld snapshots, subagents, and nil-registry turns).
-func readOnlyBuiltins() []string {
-	return []string{llm.BuiltinListArtifacts, llm.BuiltinReadArtifact, llm.BuiltinReadTranscript}
-}
-
 // offeredRegistry narrows registry to the offered tools, since the agent runs by registry, not request.
 // Whenever a turn has restrictions (Silent, explicit denied tools, or withheld tools), it returns
-// a standalone snapshot registry (no parent link, no inherited native built-in markers) so closing
-// it never touches parent MCP clients and concurrent /tools add cannot bypass turn-level restrictions.
-// release closes only the standalone snapshot.
+// a derived view (AllowExact/AllowNone + ExcludeBuiltins) that inherits the parent's sandbox policy
+// and context, never closes parent MCP clients on release, and blocks concurrent /tools add from
+// widening turn-level restrictions.
 func offeredRegistry(registry *tools.ToolRegistry, offered []tools.Tool, denied []string, restricted bool) (*tools.ToolRegistry, func()) {
 	nothing := func() {}
 	if registry == nil {
@@ -492,6 +470,5 @@ func offeredRegistry(registry *tools.ToolRegistry, offered []tools.Tool, denied 
 		return registry, nothing
 	}
 
-	snapshot := tools.NewToolRegistry(allowedTools)
-	return snapshot, func() { _ = snapshot.Close() }
+	return derivedExactView(registry, allowedTools)
 }

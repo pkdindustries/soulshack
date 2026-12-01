@@ -16,7 +16,7 @@ func TestToolsCommand_LiveLoadDoesNotBlockConfigReaders(t *testing.T) {
 	var calls atomic.Int32
 	loading, resume := make(chan struct{}), make(chan struct{})
 	registry.RegisterNative("review__lookup", func() tools.Tool {
-		if calls.Add(1) == 2 {
+		if calls.Add(1) == 1 {
 			close(loading)
 			<-resume
 		}
