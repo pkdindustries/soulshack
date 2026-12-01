@@ -145,9 +145,10 @@ tool:
 #
 # Configure specialized agents that react to IRC events (privmsg, join, mode,
 # topic) and/or act as named presets for spawn_agent (when subagents: true).
-# Omitting "tools" gives an agent ZERO tools (fail-closed); allowlists support
-# exact names, path.Match globs, and tool file paths (shell scripts or MCP JSON
-# configs; channel-write IRC tools and spawn_agent are always excluded).
+# Omitting "tools" gives an agent ZERO tools (fail-closed). Pass normal tool
+# paths (shell scripts or MCP JSON configs) just like top-level "tool:"; exact
+# tool names and path.Match globs are also supported when narrowing to specific
+# tools (channel-write IRC tools and spawn_agent are always excluded).
 #
 # agents:
 #   url-watcher:
@@ -155,7 +156,7 @@ tool:
 #     model: "anthropic/claude-haiku-4-5"
 #     prompt: "Summarize the linked page in one short IRC line with no markdown."
 #     tools:
-#       - "fetch__*"
+#       - examples/mcp/fetch.json
 #     timeout: "45s"
 #     max_concurrent: 2
 #     rate_limit: "4/10s"
@@ -172,8 +173,7 @@ tool:
 #     model: "anthropic/claude-sonnet-4-5-20250929"
 #     prompt: "Inspect the referenced pull request and summarize status, author, and diff in 1-2 IRC lines."
 #     tools:
-#       - "github__get_pull_request"
-#       - "github__list_pull_request_files"
+#       - examples/mcp/github.json
 #     timeout: "60s"
 #     memory: "scratch"
 #     reply: "direct"
@@ -188,8 +188,8 @@ tool:
 #     thinking_effort: "medium"
 #     prompt: "Investigate the topic thoroughly using your allowed tools and return concise findings."
 #     tools:
-#       - "fetch__*"
-#       - "search__*"
+#       - examples/mcp/fetch.json
+#       - examples/tools/perplexity.sh
 #     timeout: "3m"
 #     memory: "scratch"
 #     reply: "relay"
