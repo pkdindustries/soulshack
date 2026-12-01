@@ -48,14 +48,11 @@ var configFields = map[string]configField{
 	"deepseekkey":        secretSetting(func(c *settings) *string { return &c.API.DeepSeekKey }),
 	"openrouterkey":      secretSetting(func(c *settings) *string { return &c.API.OpenRouterKey }),
 	"huggingfacekey":     secretSetting(func(c *settings) *string { return &c.API.HuggingFaceKey }),
-	"thinkingeffort":     checkedStringSetting(func(c *settings) *string { return &c.Model.ThinkingEffort }, config.ValidateThinkingEffort),
+	"effort":             checkedStringSetting(func(c *settings) *string { return &c.Model.ThinkingEffort }, config.ValidateThinkingEffort),
 	"showthinkingaction": boolSetting(func(c *settings) *bool { return &c.Bot.ShowThinkingAction }),
 	"showtoolactions":    boolSetting(func(c *settings) *bool { return &c.Bot.ShowToolActions }),
 	"apitimeout":         checkedDurationSetting(func(c *settings) *time.Duration { return &c.API.Timeout }, config.ValidateAPITimeout),
 	"chunkmax":           checkedIntSetting(func(c *settings) *int { return &c.Session.ChunkMax }, config.ValidateChunkMax),
-	"urlwatcher":         boolSetting(func(c *settings) *bool { return &c.Bot.URLWatcher }),
-	"urlwatchersilent":   boolSetting(func(c *settings) *bool { return &c.Bot.URLWatcherSilent }),
-	"opwatcher":          boolSetting(func(c *settings) *bool { return &c.Bot.OpWatcher }),
 
 	// Read per spawn; whether the tool exists is fixed at startup.
 	"subagentmodel":      subagentSetting(stringSetting(func(c *settings) *string { return &c.Bot.SubagentModel })),
@@ -267,7 +264,14 @@ func subagentsEnabled(sys core.System) bool {
 	return sys != nil && sys.GetAgents() != nil
 }
 
+var configFieldAliases = map[string]string{
+	"thinkingeffort": "effort",
+}
+
 func lookupConfigField(sys core.System, name string) (configField, bool) {
+	if canonical, ok := configFieldAliases[name]; ok {
+		name = canonical
+	}
 	field, ok := configFields[name]
 	if !ok || (field.subagentOnly && !subagentsEnabled(sys)) {
 		return configField{}, false

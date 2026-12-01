@@ -202,3 +202,33 @@ func TestSamplingFieldsSetGetAndDefault(t *testing.T) {
 		t.Fatalf("/set topp -0 = %q, want topp set to: default", got)
 	}
 }
+
+func TestEffortFieldAndThinkingEffortAlias(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	ctx := mocktest.NewTurnContext(t, sys, "test").WithAdmin(true)
+
+	ctx.WithArgs("/set", "effort", "high")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "effort set to: high" {
+		t.Fatalf("/set effort high = %q, want effort set to: high", got)
+	}
+
+	// Compat alias reads and writes the same setting.
+	ctx.WithArgs("/get", "thinkingeffort")
+	(&GetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "thinkingeffort: high" {
+		t.Fatalf("/get thinkingeffort = %q, want thinkingeffort: high", got)
+	}
+
+	ctx.WithArgs("/set", "thinkingeffort", "low")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "thinkingeffort set to: low" {
+		t.Fatalf("/set thinkingeffort low = %q, want thinkingeffort set to: low", got)
+	}
+
+	ctx.WithArgs("/get", "effort")
+	(&GetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "effort: low" {
+		t.Fatalf("/get effort = %q, want effort: low", got)
+	}
+}

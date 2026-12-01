@@ -85,13 +85,11 @@ func NewCompletionRequest(config *config.Configuration, history []messages.ChatM
 
 // Complete appends msg and streams the reply. Callers must drain the stream so the turn is saved.
 func Complete(turn *core.Turn, msg string) core.CompletionStream {
-	return complete(turn, msg, false)
-}
-
-// CompleteWithoutDelegating is Complete without the spawn tool or channel-write
-// tools, for turns nobody interactively requested (child reports, passive URL/op/join turns).
-func CompleteWithoutDelegating(turn *core.Turn, msg string) core.CompletionStream {
-	return complete(turn, msg, true, subagent.ToolName)
+	var allTools []tools.Tool
+	if registry := turn.GetSystem().GetToolRegistry(); registry != nil {
+		allTools = registry.All()
+	}
+	return completeWithOptions(turn, msg, allTools, turnOptions{})
 }
 
 // CompleteWithoutTools appends msg and streams a reply with zero tools enabled:
@@ -157,7 +155,7 @@ func filterAllowedTools(registry *tools.ToolRegistry, allowPatterns []string) []
 
 // withoutToolBlocks rewrites tool calls and tool results as plain text, for a request that
 // offers no tools. Some providers refuse tool_use/tool_result blocks when the request defines
-// no tools, and a zero-tool turn (relay, op, join, tool-less child) usually follows history
+// no tools, and a zero-tool turn (relay, join, tool-less child) usually follows history
 // that has them. Only the request is rewritten; the stored transcript keeps the originals.
 func withoutToolBlocks(msgs []messages.ChatMessage) []messages.ChatMessage {
 	flattened := false
@@ -229,48 +227,6 @@ func Drain(stream core.CompletionStream, reply func(string)) bool {
 		reply(chunk)
 	}
 	return <-stream.Done == nil && answered
-}
-
-func complete(turn *core.Turn, msg string, denyChannelWrites bool, without ...string) core.CompletionStream {
-	denyChannelWrites = denyChannelWrites || turn.Silent
-
-	denied := make(map[string]bool, len(without))
-	deniedList := make([]string, 0, len(without))
-	addDenied := func(name string) {
-		if name == "" || denied[name] {
-			return
-		}
-		denied[name] = true
-		deniedList = append(deniedList, name)
-	}
-	for _, name := range without {
-		addDenied(name)
-	}
-
-	var allTools []tools.Tool
-	if registry := turn.GetSystem().GetToolRegistry(); registry != nil {
-		if denyChannelWrites {
-			for _, name := range core.ChannelWriteTools(registry) {
-				addDenied(name)
-			}
-		}
-		for _, tool := range registry.All() {
-			if denied[tool.GetName()] {
-				continue
-			}
-			if denyChannelWrites && core.IsChannelWriteTool(tool) {
-				addDenied(tool.GetName())
-				continue
-			}
-			allTools = append(allTools, tool)
-		}
-	}
-
-	restricted := denyChannelWrites || len(deniedList) > 0
-	return completeWithOptions(turn, msg, allTools, turnOptions{
-		denied:     deniedList,
-		restricted: restricted,
-	})
 }
 
 func completeWithOptions(turn *core.Turn, msg string, offeredTools []tools.Tool, opts turnOptions) core.CompletionStream {

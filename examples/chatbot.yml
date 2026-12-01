@@ -55,7 +55,7 @@ temperature: 1.0                # 0.0-2.0, higher = more creative
 # apitimeout: 5m                # API request timeout
 
 # Thinking/reasoning mode for models that support it (Claude, o1, DeepSeek, etc.)
-# thinkingeffort: off           # off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget (default: off)
+# effort: off                   # off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget (default: off; alias: thinkingeffort)
 
 # ============================================================================
 # BOT BEHAVIOR
@@ -168,6 +168,21 @@ tool:
 #         match: "^https?://[^\\s]+"
 #         addressed: false
 #
+#   op-watcher:
+#     description: "Acknowledge being opped or deopped"
+#     prompt: "Acknowledge the operator status change in one short IRC line with no markdown."
+#     timeout: "30s"
+#     memory: "channel"
+#     reply: "direct"
+#     delegate: false
+#     triggers:
+#       - event: "mode"
+#         mode: "+o"
+#         target_self: true
+#       - event: "mode"
+#         mode: "-o"
+#         target_self: true
+#
 #   github-pr:
 #     description: "Summarize GitHub pull request links"
 #     model: "anthropic/claude-sonnet-4-5-20250929"
@@ -187,7 +202,7 @@ tool:
 #   researcher:
 #     description: "Deep multi-step web and codebase research"
 #     model: "anthropic/claude-sonnet-4-5-20250929"
-#     thinking_effort: "medium"
+#     effort: "medium"
 #     prompt: "Investigate the topic thoroughly using your allowed tools and return concise findings."
 #     tools:
 #       - examples/mcp/fetch.json

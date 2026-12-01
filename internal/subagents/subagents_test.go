@@ -300,7 +300,7 @@ func TestOfferedSchemaIsTheBotsOwn(t *testing.T) {
 	}
 
 	params := spawner.GetSchema().Properties()
-	for _, name := range []string{"task", "label", "tools", "agent", "model", "prompt", "timeout", "reply", "memory", "thinking_effort"} {
+	for _, name := range []string{"task", "label", "tools", "agent", "model", "prompt", "timeout", "reply", "memory", "effort"} {
 		if _, ok := params[name]; !ok {
 			t.Errorf("the schema is missing %s", name)
 		}

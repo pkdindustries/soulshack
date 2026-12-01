@@ -167,15 +167,6 @@ func (m *MockChatContext) WithLogger(logger *slog.Logger) *MockChatContext {
 	return m
 }
 
-// WithURLWatcher sets the URLWatcher config flag.
-func (m *MockChatContext) WithURLWatcher(enabled bool) *MockChatContext {
-	m.updateConfig(func(c *config.Configuration) error {
-		c.Bot.URLWatcher = enabled
-		return nil
-	})
-	return m
-}
-
 // Thread-safe lookup mutators
 
 func (m *MockChatContext) SetUser(nick string, info *core.UserInfo) {

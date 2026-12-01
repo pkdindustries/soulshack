@@ -173,7 +173,7 @@ func newIRCClient(cfg *config.Configuration) *girc.Client {
 func newBehaviorRegistry(sys core.System, cfg *config.Configuration) *behaviors.Registry {
 	cmdRegistry := newCommandRegistry(sys)
 
-	// Order matters: lifecycle, configured YAML agents, built-in watchers, chat fallback.
+	// Order matters: lifecycle, configured YAML agents, built-in join greeting, chat fallback.
 	behaviorRegistry := behaviors.NewRegistry()
 	// Lifecycle behaviors
 	behaviorRegistry.Register(&behaviors.ConnectedBehavior{})
@@ -195,8 +195,6 @@ func newBehaviorRegistry(sys core.System, cfg *config.Configuration) *behaviors.
 		}
 	}
 	// Reactive behaviors
-	behaviorRegistry.Register(&behaviors.URLBehavior{})
-	behaviorRegistry.Register(&behaviors.OpBehavior{})
 	// BotNick serves as startup fallback; live nick comes from the IRC client when available.
 	behaviorRegistry.Register(&behaviors.JoinBehavior{BotNick: cfg.Server.Nick})
 	behaviorRegistry.Register(&behaviors.AddressedBehavior{CmdRegistry: cmdRegistry})
@@ -259,7 +257,7 @@ func registerEventHandlers(
 			stop := context.AfterFunc(sysCtx, cancelHandler)
 			defer stop()
 
-			// Background work (subagents, URL observations) derives from runCtx so it
+			// Background work (subagents, YAML agents) derives from runCtx so it
 			// outlives this handler; only the event's own turn is bound to handlerCtx.
 			chatCtx, cancel := irc.NewEventChatContext(handlerCtx, runCtx, sys, client, &ev, fatalErr)
 			defer cancel()

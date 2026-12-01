@@ -26,7 +26,7 @@ type writeToolStub struct {
 
 func (w writeToolStub) WritesChannel() bool { return w.writes }
 
-func TestTurnValuePreservesTurnAndSilence(t *testing.T) {
+func TestTurnValuePreservesTurnAndUnprivileged(t *testing.T) {
 	sys := testutil.NewMockSystem(t)
 	base := testutil.NewMockContext().WithSystem(sys).WithAdmin(true)
 
@@ -39,8 +39,7 @@ func TestTurnValuePreservesTurnAndSilence(t *testing.T) {
 	}
 
 	var gotChat core.ChatContextInterface
-	core.WithConversation(unpriv, "silent-turn", func(turn *core.Turn) {
-		turn.Silent = true
+	core.WithConversation(unpriv, "unpriv-turn", func(turn *core.Turn) {
 		derived, cancel := context.WithCancel(turn)
 		defer cancel()
 
@@ -55,17 +54,7 @@ func TestTurnValuePreservesTurnAndSilence(t *testing.T) {
 		if gotChat.IsAdmin() {
 			t.Fatal("Turn lost unprivileged status through ChatFromContext")
 		}
-		gotChat.Reply("should be suppressed")
-		gotChat.ReplyAction("action suppressed")
-		gotChat.SendAction("#test", "send action suppressed")
 	}, func(err error) { t.Fatalf("unexpected error: %v", err) })
-
-	if base.ReplyCount() != 0 {
-		t.Fatalf("silent Turn leaked replies: %v", base.AllReplies())
-	}
-	if actions := base.AllActions(); len(actions) != 0 {
-		t.Fatalf("silent Turn leaked actions: %v", actions)
-	}
 }
 
 func TestWithConversationDistinguishesBusyTimeoutAndCancel(t *testing.T) {

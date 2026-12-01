@@ -35,15 +35,12 @@ type yamlValues struct {
 	addressed          *bool
 	prompt             *string
 	greeting           *string
-	opWatcher          *bool
 	tools              []string
 	toolsSet           bool
 	toolDirs           []string
 	toolDirsSet        bool
 	showThinkingAction *bool
 	showToolActions    *bool
-	urlWatcher         *bool
-	urlWatcherSilent   *bool
 	sandbox            *bool
 	subagents          *bool
 	subagentModel      *string
@@ -324,8 +321,6 @@ func (y *yamlValues) applyBotKey(key string, v *yaml.Node) error {
 		return y.setString("prompt", &y.prompt, v)
 	case "greeting":
 		return y.setString("greeting", &y.greeting, v)
-	case "opwatcher":
-		return y.setBool("opwatcher", &y.opWatcher, v)
 	case "tool", "tools":
 		return y.setStringSlice("tool", &y.tools, &y.toolsSet, v)
 	case "tooldir", "tooldirs":
@@ -334,10 +329,6 @@ func (y *yamlValues) applyBotKey(key string, v *yaml.Node) error {
 		return y.setBool("showthinkingaction", &y.showThinkingAction, v)
 	case "showtoolactions":
 		return y.setBool("showtoolactions", &y.showToolActions, v)
-	case "urlwatcher":
-		return y.setBool("urlwatcher", &y.urlWatcher, v)
-	case "urlwatchersilent":
-		return y.setBool("urlwatchersilent", &y.urlWatcherSilent, v)
 	case "sandbox":
 		return y.setBool("sandbox", &y.sandbox, v)
 	case "subagents":
@@ -371,8 +362,8 @@ func (y *yamlValues) applyModelKey(key string, v *yaml.Node) error {
 		return y.setFloat("minp", &y.minP, v)
 	case "presencepenalty", "presence_penalty":
 		return y.setFloat("presencepenalty", &y.presencePenalty, v)
-	case "thinkingeffort":
-		return y.setString("thinkingeffort", &y.thinkingEffort, v)
+	case "effort", "thinkingeffort", "thinking_effort":
+		return y.setString("effort", &y.thinkingEffort, v)
 	case "stream":
 		return y.setBool("stream", &y.stream, v)
 	default:
@@ -459,8 +450,6 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 		return y.setString("prompt", &y.prompt, v)
 	case "greeting":
 		return y.setString("greeting", &y.greeting, v)
-	case "opwatcher":
-		return y.setBool("opwatcher", &y.opWatcher, v)
 	case "tool", "tools":
 		return y.setStringSlice("tool", &y.tools, &y.toolsSet, v)
 	case "tooldir", "tooldirs":
@@ -469,10 +458,6 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 		return y.setBool("showthinkingaction", &y.showThinkingAction, v)
 	case "showtoolactions":
 		return y.setBool("showtoolactions", &y.showToolActions, v)
-	case "urlwatcher":
-		return y.setBool("urlwatcher", &y.urlWatcher, v)
-	case "urlwatchersilent":
-		return y.setBool("urlwatchersilent", &y.urlWatcherSilent, v)
 	case "sandbox":
 		return y.setBool("sandbox", &y.sandbox, v)
 	case "subagents":
@@ -501,8 +486,8 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 		return y.setFloat("minp", &y.minP, v)
 	case "presencepenalty", "presence_penalty":
 		return y.setFloat("presencepenalty", &y.presencePenalty, v)
-	case "thinkingeffort":
-		return y.setString("thinkingeffort", &y.thinkingEffort, v)
+	case "effort", "thinkingeffort", "thinking_effort":
+		return y.setString("effort", &y.thinkingEffort, v)
 	case "stream":
 		return y.setBool("stream", &y.stream, v)
 
@@ -767,11 +752,11 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				}
 				agent.Prompt = s
 			}
-		case "thinking_effort", "thinkingeffort":
-			if s, ok, err := decodeOptionalString("thinking_effort", vNode); err != nil {
+		case "effort", "thinking_effort", "thinkingeffort":
+			if s, ok, err := decodeOptionalString("effort", vNode); err != nil {
 				return AgentConfig{}, err
 			} else if ok {
-				if err := mark("thinking_effort", kNode.Line); err != nil {
+				if err := mark("effort", kNode.Line); err != nil {
 					return AgentConfig{}, err
 				}
 				agent.ThinkingEffort = s

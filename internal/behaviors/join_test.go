@@ -1,8 +1,10 @@
 package behaviors
 
 import (
+	"sync"
 	"testing"
 
+	pollyllm "github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
 	"github.com/alexschlessinger/pollytool/tools"
 	"github.com/lrstanley/girc"
@@ -108,4 +110,17 @@ func TestJoinBehavior_CannotDelegate(t *testing.T) {
 	if len(inspector.sawAdmin) != 1 || inspector.sawAdmin[0] {
 		t.Fatalf("join behavior must run unprivileged, sawAdmin=%v", inspector.sawAdmin)
 	}
+}
+
+type adminInspectingLLM struct {
+	mocktest.MockLLM
+	mu       sync.Mutex
+	sawAdmin []bool
+}
+
+func (a *adminInspectingLLM) ChatCompletionStream(turn *core.Turn, req *pollyllm.CompletionRequest) core.CompletionStream {
+	a.mu.Lock()
+	a.sawAdmin = append(a.sawAdmin, turn.IsAdmin())
+	a.mu.Unlock()
+	return a.MockLLM.ChatCompletionStream(turn, req)
 }

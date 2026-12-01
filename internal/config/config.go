@@ -38,14 +38,11 @@ type BotConfig struct {
 	Addressed bool
 	Prompt    string
 	Greeting  string
-	OpWatcher bool
 	Tools     []string
 	// ToolDirs are directories /tools add may load new scripts or MCP configs from.
 	ToolDirs           []string
 	ShowThinkingAction bool
 	ShowToolActions    bool
-	URLWatcher         bool
-	URLWatcherSilent   bool
 	Sandbox            bool
 	// Subagents enables the delegation tool. Children run in the background and reply later.
 	Subagents bool
@@ -166,14 +163,12 @@ func GetFlags() []cli.Flag {
 		&cli.IntFlag{Name: "topk", Value: 0, Usage: "sample from the k likeliest tokens (0 = provider default)", Sources: envSrc("SOULSHACK_TOPK")},
 		&cli.FloatFlag{Name: "minp", Value: 0, Usage: "min-p sampling floor, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_MINP")},
 		&cli.FloatFlag{Name: "presencepenalty", Value: 0, Usage: "presence penalty, -2 to 2 (0 = provider default)", Sources: envSrc("SOULSHACK_PRESENCEPENALTY")},
-		&cli.StringFlag{Name: "thinkingeffort", Value: "off", Usage: "thinking effort: off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget", Sources: envSrc("SOULSHACK_THINKINGEFFORT")},
+		&cli.StringFlag{Name: "effort", Aliases: []string{"thinkingeffort"}, Value: "off", Usage: "reasoning effort: off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget", Sources: envSrc("SOULSHACK_EFFORT", "SOULSHACK_THINKINGEFFORT")},
 		&cli.BoolFlag{Name: "stream", Value: true, Usage: "enable streaming responses", Sources: envSrc("SOULSHACK_STREAM")},
 		&cli.StringSliceFlag{Name: "tool", Usage: "tools to load (shell scripts, MCP server JSON files, or native tools like irc__op)", Sources: envSrc("SOULSHACK_TOOL")},
 		&cli.StringSliceFlag{Name: "tooldir", Usage: "directories /tools add may load new tool scripts or MCP configs from (default: none; only native and already-configured tools can be added)", Sources: envSrc("SOULSHACK_TOOLDIR")},
 		&cli.BoolFlag{Name: "showthinkingaction", Value: true, Usage: "show '[thinking]' IRC action when bot is reasoning", Sources: envSrc("SOULSHACK_SHOWTHINKINGACTION")},
 		&cli.BoolFlag{Name: "showtoolactions", Value: true, Usage: "show '[calling toolname]' IRC actions when executing tools", Sources: envSrc("SOULSHACK_SHOWTOOLACTIONS")},
-		&cli.BoolFlag{Name: "urlwatcher", Usage: "enable passive URL watching and analysis", Sources: envSrc("SOULSHACK_URLWATCHER")},
-		&cli.BoolFlag{Name: "urlwatchersilent", Usage: "run URL watcher without sending a reply in chat; response is discarded", Sources: envSrc("SOULSHACK_URLWATCHERSILENT")},
 		&cli.BoolFlag{Name: "sandbox", Value: true, Usage: "run shell/bash/MCP tools inside a platform sandbox (macOS sandbox-exec, Linux bubblewrap)", Sources: envSrc("SOULSHACK_SANDBOX")},
 
 		// Subagents
@@ -192,7 +187,6 @@ func GetFlags() []cli.Flag {
 
 		// Personality / Prompting
 		&cli.StringFlag{Name: "greeting", Value: "hello.", Usage: "prompt to be used when the bot joins the channel", Sources: envSrc("SOULSHACK_GREETING")},
-		&cli.BoolFlag{Name: "opwatcher", Usage: "respond when the bot is opped or deopped", Sources: envSrc("SOULSHACK_OPWATCHER")},
 		&cli.StringFlag{Name: "prompt", Value: "you are a helpful chatbot. do not use caps. do not use emoji.", Usage: "initial system prompt", Sources: envSrc("SOULSHACK_PROMPT")},
 	}
 }
@@ -235,13 +229,10 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 			Addressed:          resolveBool(c, "addressed", y.addressed),
 			Prompt:             resolveString(c, "prompt", y.prompt),
 			Greeting:           resolveString(c, "greeting", y.greeting),
-			OpWatcher:          resolveBool(c, "opwatcher", y.opWatcher),
 			Tools:              resolveStringSlice(c, "tool", y.tools, y.toolsSet),
 			ToolDirs:           resolveStringSlice(c, "tooldir", y.toolDirs, y.toolDirsSet),
 			ShowThinkingAction: resolveBool(c, "showthinkingaction", y.showThinkingAction),
 			ShowToolActions:    resolveBool(c, "showtoolactions", y.showToolActions),
-			URLWatcher:         resolveBool(c, "urlwatcher", y.urlWatcher),
-			URLWatcherSilent:   resolveBool(c, "urlwatchersilent", y.urlWatcherSilent),
 			Sandbox:            resolveBool(c, "sandbox", y.sandbox),
 			Subagents:          resolveBool(c, "subagents", y.subagents),
 			SubagentModel:      resolveString(c, "subagentmodel", y.subagentModel),
@@ -257,7 +248,7 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 			TopK:            resolveInt(c, "topk", y.topK),
 			MinP:            resolveFloat(c, "minp", y.minP),
 			PresencePenalty: resolveFloat(c, "presencepenalty", y.presencePenalty),
-			ThinkingEffort:  resolveString(c, "thinkingeffort", y.thinkingEffort),
+			ThinkingEffort:  resolveString(c, "effort", y.thinkingEffort),
 			Stream:          resolveBool(c, "stream", y.stream),
 		},
 		Session: &SessionConfig{

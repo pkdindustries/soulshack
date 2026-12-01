@@ -8,37 +8,16 @@ import (
 )
 
 // Turn is one chat turn: the IRC context plus its leased conversation.
-// Only WithConversation and WithDetachedConversation (or test helpers) create one;
+// Only WithConversation (or test helpers) creates one;
 // Conversation is always non-nil during command and completion execution.
 type Turn struct {
 	ChatContextInterface
 
 	Conversation *memory.Conversation
-
-	// Silent suppresses replies, announcements, and channel-acting IRC tools.
-	Silent bool
-}
-
-func (t *Turn) Reply(message string) {
-	if !t.Silent {
-		t.ChatContextInterface.Reply(message)
-	}
-}
-
-func (t *Turn) ReplyAction(message string) {
-	if !t.Silent {
-		t.ChatContextInterface.ReplyAction(message)
-	}
-}
-
-func (t *Turn) SendAction(target, message string) {
-	if !t.Silent {
-		t.ChatContextInterface.SendAction(target, message)
-	}
 }
 
 // Value resolves ChatKey() to the Turn itself so ChatFromContext(turn) never unwraps
-// Turn and always preserves Silent and any stripped privileges on the underlying context.
+// Turn and always preserves any stripped privileges on the underlying context.
 func (t *Turn) Value(key any) any {
 	if key == ChatKey() {
 		return ChatContextInterface(t)
@@ -51,15 +30,6 @@ func (t *Turn) Value(key any) any {
 // context.Canceled, memory.ErrConversationBusy, or a storage error), onError (if non-nil)
 // is called with the underlying error and that error is returned.
 func WithConversation(ctx ChatContextInterface, operation string, run func(*Turn), onError func(error)) error {
-	return withConversation(ctx, operation, false, run, onError)
-}
-
-// WithDetachedConversation runs one turn on an unqueued, discarded scratch conversation.
-func WithDetachedConversation(ctx ChatContextInterface, operation string, run func(*Turn), onError func(error)) error {
-	return withConversation(ctx, operation, true, run, onError)
-}
-
-func withConversation(ctx ChatContextInterface, operation string, detached bool, run func(*Turn), onError func(error)) error {
 	key := ctx.GetConversationKey()
 	logger := ctx.GetLogger()
 	mem := ctx.GetSystem().GetMemory()
@@ -69,13 +39,8 @@ func withConversation(ctx ChatContextInterface, operation string, detached bool,
 		run(&Turn{ChatContextInterface: ctx, Conversation: conversation})
 	}
 
-	var err error
-	if detached {
-		err = mem.WithScratch(ctx, turn)
-	} else {
-		logger.Debug("turn_waiting", "conversation", key, "operation", operation)
-		err = mem.With(ctx, key, turn)
-	}
+	logger.Debug("turn_waiting", "conversation", key, "operation", operation)
+	err := mem.With(ctx, key, turn)
 	if err != nil {
 		switch {
 		case errors.Is(err, memory.ErrConversationBusy):

@@ -76,7 +76,7 @@ Key architectural boundaries:
 5.  **Execution**:
     -   **Configured YAML agents (`AgentBehavior`)**: stateless, race-free trigger matching over `privmsg`/`join`/`mode`/`topic` (with `command`, `match`, `channels`, `from`, `private`, `addressed`, `mode`, `target_self`, and `fallthrough` filters), bounded by a per-agent concurrency semaphore and token-bucket rate limiter, launching via `subagents.Launch` with `RestrictTools: true` (empty `tools:` = zero tools).
     -   **Commands** (via `AddressedBehavior` / `NonAddressedBehavior`) check admin permissions before leasing any conversation, then dispatch stateless commands directly or lease a conversation turn for conversation commands and LLM completions.
-    -   **Passive behaviors**: `OpBehavior` and `JoinBehavior` run unprivileged with **zero tools** (`llm.CompleteWithoutTools`). `URLBehavior` remains backward-compatible for `--urlwatcher` / `--urlwatchersilent`, ignoring PMs, running unprivileged via `UnprivilegedBackground`, and bounding concurrent work via `sys.Go`.
+    -   **Passive behaviors**: `JoinBehavior` runs unprivileged with **zero tools** (`llm.CompleteWithoutTools`).
     -   **Lifecycle behaviors** (`Connected`, `NickError`, `ChannelError`) handle channel joins and IRC connection error handling.
 
 ### Behavior Priority
@@ -85,7 +85,7 @@ Registration order in `internal/bot/run.go` determines priority (first-match-win
 
 1.  Lifecycle: `Connected`, `NickError`, `ChannelError`
 2.  Configured YAML agents (`AgentBehavior`), in YAML declaration order (for agents with triggers)
-3.  Built-in passive watchers: `URL`, `Op`, `Join`
+3.  Built-in join greeting: `Join`
 4.  Chat fallback: `Addressed`, `NonAddressed`
 
 For example, a YAML agent with `command: "!research"` handles `!research ...` before `NonAddressedBehavior`, while a YAML agent with `fallthrough: true` launches its background task and still lets subsequent YAML agents or chat behaviors process the event.
@@ -126,10 +126,8 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 -   `ConversationCommand` (`ExecuteTurn(turn *core.Turn)`): runs via `Registry.DispatchTurn(turn)` inside `core.WithConversation` (`/clear`, default chat completion).
 
 `core.Turn` embeds `ChatContextInterface` plus a **guaranteed non-nil** `*memory.Conversation`:
--   Overrides `Reply`, `ReplyAction`, and `SendAction` to honor `Turn.Silent`.
--   Overrides `Value(core.ChatKey())` to return `*Turn` itself so `core.ChatFromContext(turn)` never unwraps `Turn` or bypasses `Silent`.
+-   Overrides `Value(core.ChatKey())` to return `*Turn` itself so `core.ChatFromContext(turn)` never unwraps `Turn` or loses stripped privileges on the underlying context.
 -   `core.WithConversation` queues behind an active turn on the conversation key and reports typed errors (`memory.ErrConversationBusy`, `context.DeadlineExceeded`, `context.Canceled`, or storage errors) to `onError`.
--   `core.WithDetachedConversation` runs on an unqueued scratch session (`Memory.WithScratch`) discarded after completion.
 -   `core.InspectConversation` and `core.PeekConversationUsage` provide read-only views without creating sessions, acquiring turn leases, or refreshing `LastUsed`.
 
 ### `System`
@@ -159,7 +157,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 
 `LLM` (`internal/llm/polly.go`, `completion.go`, `subagent.go`) abstracts the AI provider:
 -   `ChatCompletionStream(turn, req)`: returns `core.CompletionStream{Chunks, Done}`. Callers drain `Chunks` before reading `Done`; both close after conversation history is persisted.
--   `CompleteWithoutTools(turn, msg)`: zero tools, empty standalone registry, `DisableTools: true`, and no polly built-ins; used by `subagents` relay delivery (`deliver`), `OpBehavior`, and `JoinBehavior`.
+-   `CompleteWithoutTools(turn, msg)`: zero tools, empty standalone registry, `DisableTools: true`, and no polly built-ins; used by `subagents` relay delivery (`deliver`) and `JoinBehavior`.
 -   `CompleteWithAllowedTools(turn, msg, allowPatterns)`: standalone snapshot registry matching `path.Match` patterns while unconditionally excluding `spawn_agent` and `ChannelWriteTool`, failing closed to zero tools when empty or unmatched.
 -   `RunSubagent(ctx, spec)`: runs an isolated child agent on a standalone snapshot registry with optional `Model`, `Prompt`, `ThinkingEffort`, `MaxTokens`, `Temperature`, sampling overrides (`TopP`, `TopK`, `MinP`, `PresencePenalty`), `Timeout`, `History`, and fail-closed `RestrictTools` semantics. Sampling controls inherit from the bot only when the child runs on the same model; children on a different model start at provider defaults unless they configure their own sampling overrides.
 
@@ -181,9 +179,9 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
     -   `/admins remove` refuses removing the last admin.
 3.  **Tool & Subprocess Containment**:
     -   `--sandbox` defaults to `true`; `NewSystem` probes the platform sandbox (`sandbox.Probe`) at startup and fails fast if the runtime cannot execute sandboxed commands.
-    -   Channel-write IRC tools (`irc__op`, `irc__kick`, `irc__ban`, `irc__mode_set`, `irc__invite`, `irc__topic`, `irc__action`) declare `WritesChannel() == true` and are unconditionally withheld from silent URL turns, `CompleteWithAllowedTools`, and child subagents (even under `"*"`).
+    -   Channel-write IRC tools (`irc__op`, `irc__kick`, `irc__ban`, `irc__mode_set`, `irc__invite`, `irc__topic`, `irc__action`) declare `WritesChannel() == true` and are unconditionally withheld from `CompleteWithAllowedTools` and child subagents (even under `"*"`).
     -   YAML-configured agents run with `RestrictTools: true` (omitted/empty `tools:` = zero tools). When `spawn_agent` references a named preset, caller-supplied `tools` can only narrow the preset's allowlist (widening is refused) and caller-supplied `timeout` is clamped to the operator cap.
     -   PM callers cannot spoof `irc__action` into configured channels or leak channel rosters/modes/hostmasks via `irc__names`, `irc__mode_query`, or `irc__whois`.
 4.  **Unprivileged Background & Zero-Tool Passive Execution**:
-    -   Passive URL analysis, YAML-triggered agents, and background subagent execution/delivery all run under `UnprivilegedBackground` / `WithoutAdmin` (`IsAdmin() == false`), preventing untrusted content from escalating to admin privileges.
-    -   `OpBehavior`, `JoinBehavior`, and `subagents` report relay turns (`deliver`) run with zero tools (`CompleteWithoutTools`), eliminating tool execution on passive/relay turns.
+    -   YAML-triggered agents and background subagent execution/delivery all run under `UnprivilegedBackground` / `WithoutAdmin` (`IsAdmin() == false`), preventing untrusted content from escalating to admin privileges.
+    -   `JoinBehavior` and `subagents` report relay turns (`deliver`) run with zero tools (`CompleteWithoutTools`), eliminating tool execution on passive/relay turns.

@@ -76,16 +76,16 @@ func (r *Registry) Process(ctx irc.ChatContextInterface, event *girc.Event) bool
 	return matched
 }
 
-// observe runs a completion for unrequested/passive turns; it cannot delegate.
-func observe(turn *core.Turn, prompt string, silent bool) {
-	turn.Silent = silent
-	llm.Drain(llm.CompleteWithoutDelegating(turn, prompt), turn.Reply)
+// observeWithoutTools runs a passive completion with zero tools enabled.
+func observeWithoutTools(turn *core.Turn, prompt string) {
+	llm.Drain(llm.CompleteWithoutTools(turn, prompt), turn.Reply)
 }
 
-// observeWithoutTools runs a passive completion with zero tools enabled.
-func observeWithoutTools(turn *core.Turn, prompt string, silent bool) {
-	turn.Silent = silent
-	llm.Drain(llm.CompleteWithoutTools(turn, prompt), turn.Reply)
+func serverOption(ctx irc.ChatContextInterface, key, fallback string) string {
+	if value, ok := ctx.GetServerOption(key); ok {
+		return value
+	}
+	return fallback
 }
 
 // dispatch runs stateless commands immediately, rejects unauthorized admin commands

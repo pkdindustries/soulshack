@@ -207,7 +207,7 @@ func TestExampleChatbotYAMLAndCommentedAgentsValidateCleanly(t *testing.T) {
 		t.Fatalf("examples/chatbot.yml failed validation: %v", err)
 	}
 
-	// 2. Uncommenting the agents: block must also parse and validate cleanly with the 3 examples.
+	// 2. Uncommenting the agents: block must also parse and validate cleanly with the 4 examples.
 	lines := strings.Split(string(raw), "\n")
 	inAgents := false
 	for i, line := range lines {
@@ -234,7 +234,7 @@ func TestExampleChatbotYAMLAndCommentedAgentsValidateCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("uncommented agents block in examples/chatbot.yml failed validation: %v", err)
 	}
-	wantNames := []string{"url-watcher", "github-pr", "researcher"}
+	wantNames := []string{"url-watcher", "op-watcher", "github-pr", "researcher"}
 	if len(cfg.Agents) != len(wantNames) {
 		t.Fatalf("got %d agents, want %d: %+v", len(cfg.Agents), len(wantNames), cfg.Agents)
 	}

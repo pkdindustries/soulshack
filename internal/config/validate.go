@@ -97,7 +97,7 @@ func (c *Configuration) Validate() error {
 		errs = append(errs, fmt.Errorf("invalid presencepenalty: %w", err))
 	}
 	if err := ValidateThinkingEffort(c.Model.ThinkingEffort); err != nil {
-		errs = append(errs, fmt.Errorf("invalid thinkingeffort: %w", err))
+		errs = append(errs, fmt.Errorf("invalid effort: %w", err))
 	}
 
 	// Session validation
@@ -452,7 +452,7 @@ func ValidateAgentConfig(a AgentConfig) error {
 	}
 	if a.ThinkingEffort != "" {
 		if err := ValidateThinkingEffort(a.ThinkingEffort); err != nil {
-			errs = append(errs, fmt.Errorf("invalid thinking_effort: %w", err))
+			errs = append(errs, fmt.Errorf("invalid effort: %w", err))
 		}
 	}
 	if err := ValidateMaxTokens(a.MaxTokens); err != nil {

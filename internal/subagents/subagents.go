@@ -128,7 +128,7 @@ func loggerFor(chat core.ChatContextInterface) *slog.Logger {
 }
 
 func spawnToolDescription(presets []config.AgentConfig) string {
-	base := "Hand a self-contained task to a child agent that works in the background. Use it for work that would take long enough to leave the channel waiting: research, reading something large, anything with many tool calls. You can either delegate to a named YAML preset via the agent parameter or configure an ad-hoc child directly (model, prompt, tools, timeout, reply, memory, thinking_effort). The child starts with no context beyond the brief you write unless memory is \"channel\". It cannot talk to the channel directly with IRC tools or spawn agents of its own. This call returns as soon as the child has started; its reply arrives later. Say in the channel that you have delegated, then carry on: do not claim the result before it arrives."
+	base := "Hand a self-contained task to a child agent that works in the background. Use it for work that would take long enough to leave the channel waiting: research, reading something large, anything with many tool calls. You can either delegate to a named YAML preset via the agent parameter or configure an ad-hoc child directly (model, prompt, tools, timeout, reply, memory, effort). The child starts with no context beyond the brief you write unless memory is \"channel\". It cannot talk to the channel directly with IRC tools or spawn agents of its own. This call returns as soon as the child has started; its reply arrives later. Say in the channel that you have delegated, then carry on: do not claim the result before it arrives."
 
 	var lines []string
 	for _, preset := range presets {
@@ -167,7 +167,7 @@ func newSpawnTool(tracker *Tracker, presets ...config.AgentConfig) tools.Tool {
 			"timeout":         schema.S("Optional execution timeout duration (e.g. \"30s\", \"2m\"), clamped to the operator limit."),
 			"reply":           schema.Enum("How to deliver the child's reply: relay through the main bot (default), direct to the channel, or silent.", "relay", "direct", "silent"),
 			"memory":          schema.Enum("Memory mode: scratch (isolated, default) or channel (reads channel history snapshot and records direct/silent results).", "scratch", "channel"),
-			"thinking_effort": schema.S("Optional reasoning effort override (off, dynamic, minimal, low, medium, high, xhigh, max, or token budget)."),
+			"effort":  schema.S("Optional reasoning effort override (off, dynamic, minimal, low, medium, high, xhigh, max, or token budget)."),
 		},
 		Required: []string{"task"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
@@ -271,9 +271,13 @@ func buildSpawnLaunchRequest(chat core.ChatContextInterface, task string, args t
 	if prompt := args.String("prompt"); strings.TrimSpace(prompt) != "" {
 		req.Prompt = prompt
 	}
-	if effort := strings.TrimSpace(args.String("thinking_effort")); effort != "" {
+	effort := strings.TrimSpace(args.String("effort"))
+	if effort == "" {
+		effort = strings.TrimSpace(args.String("thinking_effort"))
+	}
+	if effort != "" {
 		if err := config.ValidateThinkingEffort(effort); err != nil {
-			return LaunchRequest{}, fmt.Errorf("invalid thinking_effort: %w", err)
+			return LaunchRequest{}, fmt.Errorf("invalid effort: %w", err)
 		}
 		req.ThinkingEffort = effort
 	}

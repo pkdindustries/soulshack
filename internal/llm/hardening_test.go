@@ -37,62 +37,6 @@ func (p panicClient) ChatCompletionStream(context.Context, *polly.CompletionRequ
 	panic(p.panicVal)
 }
 
-func TestCompleteWithoutDelegatingDeniesSpawnAndChannelWriteTools(t *testing.T) {
-	sys := mocktest.NewMockSystem(t)
-	sys.ToolRegistry = parentRegistry(t)
-
-	var seenTools []tools.Tool
-	sys.LLM = &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
-		seenTools = append([]tools.Tool(nil), req.Tools...)
-		return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
-	})}
-	ctx := mocktest.NewMockContext().WithSystem(sys)
-
-	// Non-delegating turn must deny spawn_agent AND every ChannelWriteTool.
-	core.WithConversation(ctx, "non-delegating", func(turn *core.Turn) {
-		if !Drain(CompleteWithoutDelegating(turn, "passive input"), func(string) {}) {
-			t.Fatal("CompleteWithoutDelegating did not produce a reply")
-		}
-	}, nil)
-
-	got := make(map[string]bool, len(seenTools))
-	for _, tool := range seenTools {
-		got[tool.GetName()] = true
-	}
-	for _, denied := range []string{
-		subagent.ToolName,
-		"irc__op", "irc__kick", "irc__ban", "irc__mode_set",
-		"irc__topic", "irc__invite", "irc__action",
-	} {
-		if got[denied] {
-			t.Errorf("CompleteWithoutDelegating offered %s, want denied", denied)
-		}
-	}
-	for _, allowed := range []string{"irc__names", "irc__whois", "irc__mode_query", "search"} {
-		if !got[allowed] {
-			t.Errorf("CompleteWithoutDelegating dropped read-only tool %s", allowed)
-		}
-	}
-
-	// Interactive addressed Complete must keep both spawn_agent and channel-write tools.
-	seenTools = nil
-	core.WithConversation(ctx, "interactive", func(turn *core.Turn) {
-		if !Drain(Complete(turn, "interactive request"), func(string) {}) {
-			t.Fatal("Complete did not produce a reply")
-		}
-	}, nil)
-
-	got = make(map[string]bool, len(seenTools))
-	for _, tool := range seenTools {
-		got[tool.GetName()] = true
-	}
-	for _, want := range []string{subagent.ToolName, "irc__op", "irc__kick", "search"} {
-		if !got[want] {
-			t.Errorf("interactive Complete omitted %s", want)
-		}
-	}
-}
-
 func TestOfferedRegistryIsolatedAgainstConcurrentAddTool(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -101,13 +45,13 @@ func TestOfferedRegistryIsolatedAgainstConcurrentAddTool(t *testing.T) {
 		restricted bool
 	}{
 		{
-			name:       "silent empty registry",
+			name:       "restricted empty registry",
 			initial:    nil,
 			denied:     nil,
 			restricted: true,
 		},
 		{
-			name:       "silent with non-write tool only (withheld==0)",
+			name:       "restricted with non-write tool only (withheld==0)",
 			initial:    []tools.Tool{&tools.Func{Name: "search", Desc: "search"}},
 			denied:     nil,
 			restricted: true,
@@ -168,7 +112,7 @@ func TestOfferedRegistryIsolatedAgainstConcurrentAddTool(t *testing.T) {
 	}
 }
 
-func TestSilentTurnIsolatedFromMidTurnChannelWriteAddEndToEnd(t *testing.T) {
+func TestRestrictedTurnIsolatedFromMidTurnChannelWriteAddEndToEnd(t *testing.T) {
 	sys := mocktest.NewMockSystem(t)
 	sys.ToolRegistry = tools.NewToolRegistry([]tools.Tool{
 		&tools.Func{Name: "search", Desc: "search", Run: func(context.Context, tools.Args) (string, error) { return "found", nil }},
@@ -179,7 +123,7 @@ func TestSilentTurnIsolatedFromMidTurnChannelWriteAddEndToEnd(t *testing.T) {
 	sys.LLM = &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
 		calls++
 		if calls == 1 {
-			// Mid-turn /tools add while silent turn is executing!
+			// Mid-turn /tools add while restricted turn is executing!
 			sys.ToolRegistry.Register(testChannelWriteTool{Func: &tools.Func{
 				Name: "irc__kick",
 				Desc: "kick user",
@@ -196,9 +140,8 @@ func TestSilentTurnIsolatedFromMidTurnChannelWriteAddEndToEnd(t *testing.T) {
 	})}
 
 	ctx := mocktest.NewMockContext().WithSystem(sys)
-	core.WithConversation(ctx, "silent-turn", func(turn *core.Turn) {
-		turn.Silent = true
-		Drain(Complete(turn, "url content"), func(string) {})
+	core.WithConversation(ctx, "restricted-turn", func(turn *core.Turn) {
+		Drain(CompleteWithAllowedTools(turn, "content", []string{"search"}), func(string) {})
 	}, nil)
 
 	if calls != 2 {
@@ -206,7 +149,7 @@ func TestSilentTurnIsolatedFromMidTurnChannelWriteAddEndToEnd(t *testing.T) {
 	}
 	for _, tool := range secondCallTools {
 		if tool.GetName() == "irc__kick" {
-			t.Fatal("mid-turn added irc__kick became available on iteration 2 of a silent turn")
+			t.Fatal("mid-turn added irc__kick became available on iteration 2 of a restricted turn")
 		}
 	}
 }

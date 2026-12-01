@@ -52,14 +52,7 @@ type turnOptions struct {
 
 // ChatCompletionStream returns IRC output and the completion's final outcome.
 func (p *PollyLLM) ChatCompletionStream(turn *core.Turn, req *CompletionRequest) core.CompletionStream {
-	var denied []string
-	if turn.Silent {
-		denied = core.ChannelWriteTools(turn.GetSystem().GetToolRegistry())
-	}
-	return p.chatCompletionStream(turn, req, turn.GetConfig(), turnOptions{
-		denied:     denied,
-		restricted: turn.Silent,
-	})
+	return p.chatCompletionStream(turn, req, turn.GetConfig(), turnOptions{})
 }
 
 func (p *PollyLLM) chatCompletionStream(

@@ -229,6 +229,7 @@ func TestYAMLAgentsStrictErrors(t *testing.T) {
 		{"unknown agent null key", "agents:\n  foo:\n    bogus: null\n", "unknown key"},
 		{"unknown trigger key", "agents:\n  foo:\n    triggers:\n      - command: '!go'\n        bogus: true\n", "unknown key"},
 		{"unknown trigger null key", "agents:\n  foo:\n    triggers:\n      - command: '!go'\n        bogus:\n", "unknown key"},
+		{"duplicate alias effort and thinking_effort", "agents:\n  foo:\n    effort: low\n    thinking_effort: high\n", "duplicate setting"},
 		{"duplicate alias thinking_effort", "agents:\n  foo:\n    thinking_effort: low\n    thinkingeffort: high\n", "duplicate setting"},
 		{"duplicate alias max_tokens", "agents:\n  foo:\n    max_tokens: 100\n    maxtokens: 200\n", "duplicate setting"},
 		{"rate_limit conflicts with rate_burst", "agents:\n  foo:\n    rate_limit: '4/8s'\n    rate_burst: 4\n", "conflicts with"},
@@ -285,11 +286,11 @@ func TestAgentValidationRules(t *testing.T) {
 			a.Model = "openai/gpt 5"
 			return []config.AgentConfig{a}
 		}, "invalid model"},
-		{"invalid thinking_effort", func() []config.AgentConfig {
+		{"invalid effort", func() []config.AgentConfig {
 			a := validBase()
 			a.ThinkingEffort = "galaxybrain"
 			return []config.AgentConfig{a}
-		}, "thinking_effort"},
+		}, "effort"},
 		{"negative max_tokens", func() []config.AgentConfig {
 			a := validBase()
 			a.MaxTokens = -1
@@ -516,13 +517,36 @@ func TestConfigurationCloneDeepCopiesAgentsAndStoreConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
-func TestNoURLWatcherToolsCLIFlagAdded(t *testing.T) {
+func TestNoLegacyWatcherCLIFlags(t *testing.T) {
+	forbidden := map[string]bool{
+		"urlwatcher":       true,
+		"urlwatchersilent": true,
+		"urlwatchertools":  true,
+		"opwatcher":        true,
+	}
 	for _, flag := range config.GetFlags() {
 		for _, name := range flag.Names() {
-			if name == "urlwatchertools" {
-				t.Fatal("unexpected --urlwatchertools CLI flag present")
+			if forbidden[name] {
+				t.Fatalf("unexpected legacy watcher CLI flag --%s present", name)
 			}
 		}
+	}
+}
+
+func TestLegacyWatcherYAMLKeysRejected(t *testing.T) {
+	for _, key := range []string{"urlwatcher", "urlwatchersilent", "opwatcher"} {
+		t.Run("flat_"+key, func(t *testing.T) {
+			yamlPath := writeYAML(t, key+": true\n")
+			if _, err := parseConfigErr("--config", yamlPath); err == nil {
+				t.Fatalf("expected error for removed YAML key %q", key)
+			}
+		})
+		t.Run("nested_"+key, func(t *testing.T) {
+			yamlPath := writeYAML(t, "bot:\n  "+key+": true\n")
+			if _, err := parseConfigErr("--config", yamlPath); err == nil {
+				t.Fatalf("expected error for removed nested YAML key bot.%s", key)
+			}
+		})
 	}
 }
 

@@ -75,61 +75,6 @@ func TestConversationCancellationReachesTheTurn(t *testing.T) {
 	}, nil)
 }
 
-func TestDetachedConversationIsDiscarded(t *testing.T) {
-	sys := mocktest.NewMockSystem(t)
-	ctx := mocktest.NewMockContext().WithSystem(sys)
-	core.WithConversation(ctx, "seed", func(turn *core.Turn) {
-		turn.Conversation.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "named history"}})
-	}, nil)
-
-	for _, canceled := range []bool{false, true} {
-		parent, cancel := context.WithCancel(context.Background())
-		detached := mocktest.NewMockContext().WithSystem(sys).WithContext(parent)
-		core.WithDetachedConversation(detached, "silent", func(turn *core.Turn) {
-			for _, msg := range turn.Conversation.Messages() {
-				if msg.Content == "named history" {
-					t.Fatal("detached turn inherited the conversation's history")
-				}
-			}
-			turn.Conversation.Append([]messages.ChatMessage{{Role: messages.MessageRoleUser, Content: "temporary"}})
-			if canceled {
-				cancel()
-			}
-		}, nil)
-		cancel()
-
-		keys := sys.Memory.Keys()
-		if len(keys) != 1 || keys[0] != ctx.GetConversationKey() {
-			t.Fatalf("detached turn registered a conversation (canceled=%v): %v", canceled, keys)
-		}
-	}
-
-	core.WithConversation(ctx, "verify", func(turn *core.Turn) {
-		history := turn.Conversation.Messages()
-		if len(history) != 1 || history[0].Content != "named history" {
-			t.Fatalf("detached turns changed the conversation: %+v", history)
-		}
-	}, nil)
-}
-
-func TestDetachedConversationDoesNotQueueOnChannel(t *testing.T) {
-	sys := mocktest.NewMockSystem(t)
-	ctx := mocktest.NewMockContext().WithSystem(sys)
-
-	core.WithConversation(ctx, "holding", func(*core.Turn) {
-		waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		detached := mocktest.NewMockContext().WithSystem(sys).WithContext(waitCtx)
-		ran := false
-		core.WithDetachedConversation(detached, "silent", func(*core.Turn) {
-			ran = true
-		}, func(err error) { t.Fatalf("detached turn failed behind channel turn: %v", err) })
-		if !ran {
-			t.Fatal("detached turn did not run while channel turn was active")
-		}
-	}, nil)
-}
-
 func TestConversationIdleExpiryStartsFresh(t *testing.T) {
 	sys := mocktest.NewMockSystem(t)
 	ctx := mocktest.NewMockContext().WithSystem(sys)

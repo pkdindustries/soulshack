@@ -11,7 +11,7 @@
 -   **Hardened by Default**: Platform sandboxing enabled by default, fail-closed admin controls, startup environment secret scrubbing, and full TLS + SASL support.
 -   **Conversation Management**: Per-channel and per-PM memory with configurable context budgets, idle expiry, and optional SQLite persistence.
 -   **Streaming & Resilience**: Real-time IRC-chunked responses, panic recovery, graceful shutdown draining, and exponential-backoff reconnection.
--   **Passive Mode & Subagents**: Optional URL watching, op watching, and background child agents.
+-   **YAML Agents & Subagents**: Event-driven YAML agents (URL, op, topic, and command triggers) and background child agents.
 -   **Runtime Configuration**: Manage settings, admins, and tools live via IRC commands.
 
 ## Quickstart
@@ -73,8 +73,7 @@ docker build . -t soulshack:dev
       --apitimeout 5m \
       --tool "examples/tools/datetime.sh" \
       --tool "irc__op" \
-      --thinkingeffort off \
-      --urlwatcher \
+      --effort off \
       --verbose
     ```
 
@@ -94,8 +93,7 @@ docker build . -t soulshack:dev
       --maxtokens 4096 \
       --temperature 1 \
       --apitimeout 5m \
-      --thinkingeffort off \
-      --urlwatcher \
+      --effort off \
       --verbose
     # Note: Local file tools/scripts require volume mounts to work in Docker
     ```
@@ -177,7 +175,7 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--topk` | `0` | `SOULSHACK_TOPK` | Sample from the `k` likeliest tokens (`0` = provider default) |
 | `--minp` | `0` | `SOULSHACK_MINP` | Min-p sampling floor, 0–1 (`0` = provider default) |
 | `--presencepenalty` | `0` | `SOULSHACK_PRESENCEPENALTY` | Presence penalty, -2 to 2 (`0` = provider default) |
-| `--thinkingeffort` | `off` | `SOULSHACK_THINKINGEFFORT` | Reasoning effort: `off`, `dynamic`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a token budget |
+| `--effort` | `off` | `SOULSHACK_EFFORT` | Reasoning effort: `off`, `dynamic`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a token budget (compat alias: `--thinkingeffort` / `SOULSHACK_THINKINGEFFORT`) |
 | `--stream` | `true` | `SOULSHACK_STREAM` | Enable streaming responses |
 | `-t, --apitimeout` | `5m` | `SOULSHACK_APITIMEOUT` | Timeout for each completion request |
 | `--openaikey` | | `SOULSHACK_OPENAIKEY` | OpenAI API key |
@@ -194,9 +192,6 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--showthinkingaction` | `true` | `SOULSHACK_SHOWTHINKINGACTION` | Send IRC action when reasoning takes over 30s |
 | `--showtoolactions` | `true` | `SOULSHACK_SHOWTOOLACTIONS` | Send `[calling toolname]` IRC actions while running tools |
 | `--tooldir` | none | `SOULSHACK_TOOLDIR` | Directories `/tools add` may load new tool scripts or MCP configs from (YAML: `tooldir`) |
-| `--urlwatcher` | `false` | `SOULSHACK_URLWATCHER` | Enable passive URL watching in channels |
-| `--urlwatchersilent` | `false` | `SOULSHACK_URLWATCHERSILENT` | Run URL watcher on a scratch conversation without posting a reply |
-| `--opwatcher` | `false` | `SOULSHACK_OPWATCHER` | Respond when the bot is opped or deopped |
 | `--maxcontext` | `0` | `SOULSHACK_MAXCONTEXT` | Per-request token budget; history is compacted to fit (`0` = unlimited) |
 | `-S, --sessionduration` | `10m` (`0` with `--sessiondb`) | `SOULSHACK_SESSIONDURATION` | Idle time before a conversation is forgotten (`0` = never) |
 | `--sessiondb` | | `SOULSHACK_SESSIONDB` | SQLite file for persistent conversations (empty = in-memory) |
@@ -207,9 +202,7 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--subagentmax` | `4` | `SOULSHACK_SUBAGENTMAX` | Max concurrent child agents globally (`0` = unlimited) |
 | `--subagentmaxperchat` | `2` | `SOULSHACK_SUBAGENTMAXPERCHAT` | Max concurrent child agents per conversation (`0` = unlimited) |
 
-`--urlwatcher` ignores private messages, runs unprivileged in the channel's conversation, is concurrency-bounded, and cannot spawn child agents. `--urlwatchersilent` runs unqueued on a scratch conversation, withholds channel-acting IRC tools, and discards the result.
-
-`--opwatcher` sends the MODE event to the model as `(nick:alice) MODE #channel +o soulshack` in the channel's conversation with zero tools enabled (`CompleteWithoutTools`). Join greetings (`--greeting`) likewise run unprivileged with zero tools enabled.
+Join greetings (`--greeting`) run unprivileged with zero tools enabled (`CompleteWithoutTools`). For URL watching, op watching, topic triggers, or custom `!command` handlers, define event-driven agents under YAML `agents:` (see [Subagents & Configured Agents](#subagents--configured-agents)).
 
 ### YAML Configuration
 
@@ -243,9 +236,6 @@ bot:
   tools:                 # alias: tool
     - "examples/tools/datetime.sh"
     - "irc__op"
-  urlwatcher: false
-  urlwatchersilent: false
-  opwatcher: false
   showthinkingaction: true
   showtoolactions: true
   subagents: false
@@ -262,7 +252,7 @@ model:
   topk: 0                # alias: top_k (0 = provider default, >= 0)
   minp: 0                # alias: min_p (0 = provider default, 0-1)
   presencepenalty: 0     # alias: presence_penalty (0 = provider default, -2 to 2)
-  thinkingeffort: "off"
+  effort: "off"          # alias: thinkingeffort, thinking_effort
   stream: true
 
 session:
@@ -326,7 +316,7 @@ Run with: `./soulshack --config config.yml`
 | `/admins` / `/admins list` | Yes | List configured admin hostmasks |
 | `/admins add <hostmask>` | Yes | Add an admin hostmask (case-insensitive) |
 | `/admins remove <hostmask>` | Yes | Remove an admin hostmask (refuses removing the last remaining admin) |
-| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `thinkingeffort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `urlwatcher`, `urlwatchersilent`, `opwatcher`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; sampling params accept `default` or `0` to clear) |
+| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `effort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; sampling params accept `default` or `0` to clear; `thinkingeffort` is accepted as an alias for `effort`) |
 | `/get <key>` | No | Get a config parameter (API keys are masked) |
 | `/stats` | No | Show conversation statistics (read-only snapshot) |
 | `/clear` | Yes | Clear the current conversation and cancel any active agents for it |
@@ -366,7 +356,7 @@ agents:
 
   researcher:
     description: "Deep background research"
-    thinking_effort: "medium"
+    effort: "medium"
     tools: ["examples/mcp/fetch.json", "examples/tools/perplexity.sh"]
     timeout: "3m"
     memory: "scratch"
@@ -395,9 +385,9 @@ agents:
 When `--subagents` is enabled, the model receives `spawn_agent` and `list_agents`:
 
 -   **Named presets**: pass `agent: "<name>"` to delegate to any configured YAML agent with `delegate` unset or `true` (delegatable presets and descriptions are automatically listed in `spawn_agent`'s tool description). Passing `tools` alongside `agent` can only **narrow** the preset's allowlist—any pattern that would grant tools outside the preset is rejected.
--   **Ad-hoc parameters**: the model can also configure spawns directly (with or without `agent`) using optional `label`, `tools`, `model`, `prompt`, `timeout` (clamped to `--subagenttimeout`, or `--apitimeout` when unset), `reply` (`relay`|`direct`|`silent`), `memory` (`scratch`|`channel`), and `thinking_effort`.
+-   **Ad-hoc parameters**: the model can also configure spawns directly (with or without `agent`) using optional `label`, `tools`, `model`, `prompt`, `timeout` (clamped to `--subagenttimeout`, or `--apitimeout` when unset), `reply` (`relay`|`direct`|`silent`), `memory` (`scratch`|`channel`), and `effort`.
 -   **Isolation & limits**: omitting `tools` on an ad-hoc spawn inherits child-safe loaded tools (excluding `spawn_agent`, `list_agents`, and channel-write IRC tools); passing explicit `tools` (or using a YAML preset) restricts the child to a standalone snapshot of only those matching child-safe tools (with empty allowlists failing closed to zero tools). Over `--subagentmax`/`--subagentmaxperchat`, the spawn is refused.
--   **Zero-tool delivery**: report relay turns (`deliver`), `--opwatcher`, and `--greeting` (`JoinBehavior`) all run unprivileged with zero tools (`CompleteWithoutTools`).
+-   **Zero-tool delivery**: report relay turns (`deliver`) and `--greeting` (`JoinBehavior`) run unprivileged with zero tools (`CompleteWithoutTools`).
 
 ## Built-in Tools
 
@@ -421,7 +411,7 @@ Soulshack ships with hardened defaults:
 2.  **Sandboxed Tool Execution by Default**: `--sandbox` defaults to **`true`** (disable explicitly with `--sandbox=false`, `sandbox: false` in YAML, or `SOULSHACK_SANDBOX=false`). All shell scripts, the built-in `bash` tool, and MCP servers run inside a platform sandbox.
 3.  **Startup Sandbox Probing**: When `--sandbox` is enabled, soulshack verifies the platform backend exists and runs a startup probe (`sandbox.Probe`) to confirm commands can actually execute inside the sandbox; if unavailable or blocked, startup fails fast with an actionable error.
 4.  **Environment Secret Scrubbing**: After configuration is loaded at startup and before any tool `--schema` discovery or subprocess launch, soulshack scrubs all `SOULSHACK_*` environment variables (API keys, `SOULSHACK_SASLPASS`, `SOULSHACK_CHANNELKEY`, etc.) from the process environment so tool subprocesses cannot read them — whether `--sandbox` is `true` or `false`.
-5.  **Unprivileged Background & Zero-Tool Passive Turns**: Passive URL analysis, YAML-triggered agents, and background subagent execution/delivery all run with admin privileges stripped (`UnprivilegedBackground` / `WithoutAdmin`). Subagent report relay turns (`deliver`), `OpBehavior`, and `JoinBehavior` execute with zero tools (`CompleteWithoutTools`), and YAML agents default fail-closed to zero tools unless explicitly allowlisted (and `spawn_agent` with a named preset can only narrow—never widen—its tool allowlist).
+5.  **Unprivileged Background & Zero-Tool Passive Turns**: YAML-triggered agents and background subagent execution/delivery all run with admin privileges stripped (`UnprivilegedBackground` / `WithoutAdmin`). Subagent report relay turns (`deliver`) and `JoinBehavior` execute with zero tools (`CompleteWithoutTools`), and YAML agents default fail-closed to zero tools unless explicitly allowlisted (and `spawn_agent` with a named preset can only narrow—never widen—its tool allowlist).
 
 ### Sandbox Details
 

@@ -644,3 +644,12 @@ func TestAgentBehaviorConcurrentRaceFreeMatchingAndCancelSession(t *testing.T) {
 		t.Fatalf("semaphore active = %d after CancelSession, want 0", activeAfterCancel)
 	}
 }
+
+func settled(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the observation never finished")
+	}
+}

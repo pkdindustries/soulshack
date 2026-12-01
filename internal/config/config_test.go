@@ -169,13 +169,10 @@ bot:
   addressed: false
   prompt: "custom prompt"
   greeting: "hi"
-  opwatcher: true
   tools:
     - "irc__op"
   showthinkingaction: false
   showtoolactions: false
-  urlwatcher: true
-  urlwatchersilent: true
   sandbox: false
   subagents: true
   subagentmodel: "openai/gpt-5"
@@ -395,7 +392,8 @@ func TestConfigurationValidation(t *testing.T) {
 			{"temperature NaN", []string{"--temperature", "NaN"}, "temperature"},
 			{"temperature +Inf", []string{"--temperature", "+Inf"}, "temperature"},
 			{"temperature -Inf", []string{"--temperature", "-Inf"}, "temperature"},
-			{"invalid thinkingeffort", []string{"--thinkingeffort", "galaxybrain"}, "thinkingeffort"},
+			{"invalid effort", []string{"--effort", "galaxybrain"}, "effort"},
+			{"invalid thinkingeffort alias", []string{"--thinkingeffort", "galaxybrain"}, "effort"},
 			{"negative sessionduration", []string{"--sessionduration", "-1m"}, "sessionduration"},
 			{"negative maxcontext", []string{"--maxcontext", "-10"}, "maxcontext"},
 			{"invalid admin hostmask", []string{"--admins", "not-a-hostmask"}, "admin hostmask"},
@@ -432,9 +430,35 @@ func TestConfigurationValidation(t *testing.T) {
 			t.Fatalf("unexpected valid boundary config: %+v %+v", cfg.Session, cfg.Model)
 		}
 
-		cfg = parseConfig(t, "--chunkmax", "4", "--temperature", "2")
-		if cfg.Session.ChunkMax != 4 || cfg.Model.Temperature != 2 {
+		cfg = parseConfig(t, "--chunkmax", "4", "--temperature", "2", "--effort", "high")
+		if cfg.Session.ChunkMax != 4 || cfg.Model.Temperature != 2 || cfg.Model.ThinkingEffort != "high" {
 			t.Fatalf("unexpected upper boundary config: %+v %+v", cfg.Session, cfg.Model)
+		}
+	})
+
+	t.Run("effort flag, env, and YAML compat aliases", func(t *testing.T) {
+		yamlPath := writeYAML(t, "model:\n  effort: medium\n")
+		cfg := parseConfig(t, "--config", yamlPath)
+		if cfg.Model.ThinkingEffort != "medium" {
+			t.Fatalf("YAML model.effort = %q, want medium", cfg.Model.ThinkingEffort)
+		}
+
+		// Duplicate effort + thinkingeffort in YAML is rejected.
+		dupPath := writeYAML(t, "effort: low\nthinkingeffort: high\n")
+		if _, err := parseConfigErr("--config", dupPath); err == nil {
+			t.Fatal("expected duplicate setting error for effort + thinkingeffort")
+		}
+
+		// SOULSHACK_THINKINGEFFORT works as fallback; SOULSHACK_EFFORT wins.
+		t.Setenv("SOULSHACK_THINKINGEFFORT", "low")
+		cfg = parseConfig(t)
+		if cfg.Model.ThinkingEffort != "low" {
+			t.Fatalf("SOULSHACK_THINKINGEFFORT = %q, want low", cfg.Model.ThinkingEffort)
+		}
+		t.Setenv("SOULSHACK_EFFORT", "xhigh")
+		cfg = parseConfig(t)
+		if cfg.Model.ThinkingEffort != "xhigh" {
+			t.Fatalf("SOULSHACK_EFFORT = %q, want xhigh", cfg.Model.ThinkingEffort)
 		}
 	})
 
