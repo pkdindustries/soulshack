@@ -160,7 +160,7 @@ tool:
 #     timeout: "45s"
 #     max_concurrent: 2
 #     rate_limit: "4/10s"
-#     memory: "channel"          # scratch (default) | channel
+#     memory: "scratch"          # scratch (default) | channel
 #     reply: "direct"            # relay (default) | direct | silent
 #     delegate: false            # trigger-only; cannot be called via spawn_agent
 #     triggers:

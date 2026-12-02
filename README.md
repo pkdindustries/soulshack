@@ -344,7 +344,7 @@ agents:
     timeout: "45s"
     max_concurrent: 2          # per-agent concurrency cap (default 4)
     rate_limit: "4/10s"        # token bucket <burst>/<interval> (default 4/2s)
-    memory: "channel"          # scratch (default) | channel
+    memory: "scratch"          # scratch (default) | channel
     reply: "direct"            # relay (default) | direct | silent
     delegate: false            # nil/true allows spawn_agent(agent="name")
     triggers:
