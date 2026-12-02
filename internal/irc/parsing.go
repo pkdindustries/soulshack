@@ -1,124 +1,166 @@
 package irc
 
 import (
-	"errors"
-	"net"
-	"regexp"
 	"strings"
+
+	"pkdindustries/soulshack/internal/config"
 )
 
-// CheckAddressed returns true if message starts with botNick followed by a separator or end of string.
-func CheckAddressed(message, botNick string) bool {
-	// If botNick is empty, it matches everything (legacy behavior from HasPrefix)
-	if botNick == "" {
-		return true
+// FoldNick normalizes an IRC nickname or channel name using the server's CASEMAPPING.
+// It folds only what the server itself folds, byte for byte, so two names the server
+// treats as distinct never share a key: "rfc1459" (also assumed when the server
+// advertises nothing) folds A-Z and []\^, the strict variant folds A-Z and []\, and
+// "ascii" or any mapping soulshack does not know folds A-Z alone. Under-folding an
+// unknown mapping can split one name across two keys; over-folding would merge two
+// users' conversations. Non-ASCII bytes are never altered.
+func FoldNick(nick, caseMapping string) string {
+	switch strings.ToLower(caseMapping) {
+	case "", "rfc1459":
+		return strings.Map(foldRFC1459, nick)
+	case "rfc1459-strict", "strict-rfc1459":
+		return strings.Map(foldRFC1459Strict, nick)
+	default:
+		return strings.Map(foldASCII, nick)
 	}
-	if !strings.HasPrefix(message, botNick) {
-		return false
-	}
-	if len(message) == len(botNick) {
-		return true
-	}
-	// Check that the next character is a separator
-	next := message[len(botNick)]
-	return next == ' ' || next == ':' || next == ','
 }
 
-// CheckAdmin returns true if hostmask matches any admin in the list.
-// WARNING: Returns true if adminList is empty (legacy behavior - everyone is admin).
+func foldASCII(r rune) rune {
+	if r >= 'A' && r <= 'Z' {
+		return r + ('a' - 'A')
+	}
+	return r
+}
+
+func foldRFC1459Strict(r rune) rune {
+	switch r {
+	case '[':
+		return '{'
+	case ']':
+		return '}'
+	case '\\':
+		return '|'
+	}
+	return foldASCII(r)
+}
+
+func foldRFC1459(r rune) rune {
+	if r == '^' {
+		return '~'
+	}
+	return foldRFC1459Strict(r)
+}
+
+// StripAddressed checks whether message starts with botNick (compared using
+// FoldNick under caseMapping) followed by end-of-string or a separator
+// (space, tab, ':', or ','). When addressed, it returns the remaining trimmed
+// text after the nick/separator and true.
+func StripAddressed(message, botNick, caseMapping string) (string, bool) {
+	if botNick == "" || len(message) < len(botNick) {
+		return "", false
+	}
+	if FoldNick(message[:len(botNick)], caseMapping) != FoldNick(botNick, caseMapping) {
+		return "", false
+	}
+	if len(message) == len(botNick) {
+		return "", true
+	}
+	next := message[len(botNick)]
+	switch next {
+	case ' ', '\t', ':', ',':
+		return strings.TrimSpace(message[len(botNick)+1:]), true
+	default:
+		return "", false
+	}
+}
+
+// CheckAddressed returns true if message starts with botNick (case-insensitive
+// RFC1459 folding) followed by a separator or end of string.
+func CheckAddressed(message, botNick string) bool {
+	_, ok := StripAddressed(message, botNick, "rfc1459")
+	return ok
+}
+
+// CheckAdmin matches a hostmask against case-insensitive admin masks.
+// Only * and ? are wildcards, and neither crosses '!' or '@'.
+// Fails closed: returns false when adminList is empty.
 func CheckAdmin(hostmask string, adminList []string) bool {
 	if len(adminList) == 0 {
-		return true
+		return false
 	}
+	if ValidateAdminMask(hostmask) != nil {
+		return false
+	}
+	nick, user, host := splitHostmask(hostmask)
 	for _, admin := range adminList {
-		if admin == hostmask {
+		if ValidateAdminMask(admin) != nil {
+			continue
+		}
+		aNick, aUser, aHost := splitHostmask(admin)
+		if matchWildcard(aNick, nick) && matchWildcard(aUser, user) && matchWildcard(aHost, host) {
 			return true
 		}
 	}
 	return false
 }
 
-// CheckPrivate returns true if target is not a channel (doesn't start with #).
-func CheckPrivate(target string) bool {
-	return !strings.HasPrefix(target, "#")
+func splitHostmask(mask string) (nick, user, host string) {
+	nick, rest, _ := strings.Cut(mask, "!")
+	user, host, _ = strings.Cut(rest, "@")
+	return nick, user, host
 }
 
-// RFC 2812 compliant patterns
-var (
-	// Nick: starts with letter or special, followed by letters, digits, special, or hyphen
-	// Special chars: [\]^_`{|}
-	nickRegex = regexp.MustCompile(`^[a-zA-Z\[\]\\^\x60_{|}][a-zA-Z0-9\[\]\\^\x60_{|}\-]*$`)
+// matchWildcard performs case-insensitive glob matching where '*' matches zero
+// or more runes and '?' matches any single rune. All other characters are literal.
+func matchWildcard(pattern, value string) bool {
+	p := []rune(strings.ToLower(pattern))
+	v := []rune(strings.ToLower(value))
 
-	// User: alphanumeric with optional ~ prefix, allows -_.
-	userRegex = regexp.MustCompile(`^~?[a-zA-Z0-9_.\-]+$`)
+	pi, vi := 0, 0
+	starIdx := -1
+	matchIdx := 0
 
-	// Hostname: DNS labels (letters, digits, hyphens) separated by dots
-	hostnameRegex = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?\.)*[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?$`)
-)
-
-// ValidateHostmask validates an IRC hostmask in the format nick!user@host per RFC 2812.
-func ValidateHostmask(hostmask string) error {
-	if hostmask == "" {
-		return errors.New("hostmask cannot be empty")
-	}
-
-	// Find ! and @ positions
-	exclamIdx := strings.Index(hostmask, "!")
-	atIdx := strings.Index(hostmask, "@")
-
-	if exclamIdx == -1 {
-		return errors.New("hostmask must contain '!' (format: nick!user@host)")
-	}
-	if atIdx == -1 {
-		return errors.New("hostmask must contain '@' (format: nick!user@host)")
-	}
-	if exclamIdx >= atIdx {
-		return errors.New("'!' must come before '@' (format: nick!user@host)")
+	for vi < len(v) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == v[vi]) {
+			pi++
+			vi++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = vi
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			vi = matchIdx
+		} else {
+			return false
+		}
 	}
 
-	nick := hostmask[:exclamIdx]
-	user := hostmask[exclamIdx+1 : atIdx]
-	host := hostmask[atIdx+1:]
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
 
-	// Validate nick
-	if nick == "" {
-		return errors.New("nick cannot be empty")
-	}
-	if len(nick) > 30 {
-		return errors.New("nick too long (max 30 characters)")
-	}
-	if !nickRegex.MatchString(nick) {
-		return errors.New("invalid nick: must start with letter or special char, contain only letters, digits, special chars, or hyphens")
-	}
+// ValidateAdminMask accepts nick!user@host masks, wildcards and cloaks included.
+func ValidateAdminMask(mask string) error {
+	return config.ValidateAdminMask(mask)
+}
 
-	// Validate user
-	if user == "" {
-		return errors.New("user cannot be empty")
+// IsChannel reports whether target names a channel rather than a nick: it starts with
+// a channel prefix (#, &, + or !) and holds none of the bytes a channel name can never
+// contain. Unlike girc.IsValidChannel it applies no RFC length or ':' rule, since
+// servers allow longer names (64 bytes on InspIRCd and Ergo, fewer characters still in
+// multi-byte scripts) and treating those channels as private messages would answer
+// every line said in them.
+func IsChannel(target string) bool {
+	if len(target) < 2 || strings.IndexByte("#&+!", target[0]) < 0 {
+		return false
 	}
-	if len(user) > 64 {
-		return errors.New("user too long (max 64 characters)")
-	}
-	if !userRegex.MatchString(user) {
-		return errors.New("invalid user: must be alphanumeric with optional ~ prefix, allows -_.")
-	}
+	return !strings.ContainsAny(target, "\x00\x07\r\n ,")
+}
 
-	// Validate host
-	if host == "" {
-		return errors.New("host cannot be empty")
-	}
-	if len(host) > 253 {
-		return errors.New("host too long (max 253 characters)")
-	}
-
-	// Check if it's a valid IP address
-	if net.ParseIP(host) != nil {
-		return nil
-	}
-
-	// Check if it's a valid hostname
-	if !hostnameRegex.MatchString(host) {
-		return errors.New("invalid host: must be a valid hostname or IP address")
-	}
-
-	return nil
+// CheckPrivate returns true if target is not an IRC channel.
+func CheckPrivate(target string) bool {
+	return !IsChannel(target)
 }

@@ -5,47 +5,51 @@ import (
 	"strings"
 	"time"
 
-	"pkdindustries/soulshack/internal/irc"
-
 	"github.com/alexschlessinger/pollytool/messages"
-	"github.com/alexschlessinger/pollytool/sessions"
+
+	"pkdindustries/soulshack/internal/core"
 )
 
-// StatsCommand handles the /stats command for showing session statistics
+// StatsCommand reports conversation statistics without leasing a turn or allocating a session.
 type StatsCommand struct{}
+
+var _ StatelessCommand = (*StatsCommand)(nil)
 
 func (c *StatsCommand) Name() string    { return "/stats" }
 func (c *StatsCommand) AdminOnly() bool { return false }
 
-func (c *StatsCommand) Execute(ctx irc.ChatContextInterface) {
-	session := ctx.GetSession()
-	history := session.GetHistory()
-	metadata := session.GetMetadata()
-
-	// Get capacity percentage using the interface method
-	percentage := session.GetCapacityPercentage()
+func (c *StatsCommand) Execute(ctx core.ChatContextInterface) {
+	snap, err := core.InspectConversation(ctx)
+	if err != nil {
+		ctx.GetLogger().Error("stats_inspect_failed", "error", err)
+		ctx.Reply("Failed to read conversation statistics.")
+		return
+	}
 
 	// Calculate token breakdown
 	totalInputTokens := 0
 	totalOutputTokens := 0
-	totalEstimated := 0
 
 	// Track participants (IRC-specific)
 	participants := make(map[string]bool)
+	counts := make(map[string]int)
+	storedMessages := 0
 
-	for _, msg := range history {
-		// Token counting
+	for _, msg := range snap.Messages {
+		// Token counting (including any internal usage-only records)
 		input := msg.GetInputTokens()
 		output := msg.GetOutputTokens()
 
 		if input > 0 || output > 0 {
 			totalInputTokens += input
 			totalOutputTokens += output
-		} else {
-			// Using estimation fallback
-			estimated := sessions.EstimateTokens(msg)
-			totalEstimated += estimated
 		}
+
+		if msg.Role == messages.MessageRoleInternal {
+			continue
+		}
+		storedMessages++
+		counts[string(msg.Role)]++
 
 		// Track participants from user messages
 		if msg.Role == messages.MessageRoleUser {
@@ -64,42 +68,45 @@ func (c *StatsCommand) Execute(ctx irc.ChatContextInterface) {
 		}
 	}
 
-	// Get message counts and tool calls using new interface methods
-	messageCounts := session.GetMessageCounts()
-
-	// Calculate TTL information
-	ttlStr := "unlimited"
-	if metadata.TTL > 0 {
-		timeRemaining := session.GetTimeToExpiry()
-
-		if timeRemaining > 0 {
-			ttlStr = fmt.Sprintf("expires in %s", formatDuration(timeRemaining))
-		} else {
-			ttlStr = "expired"
-		}
+	ttlStr := "disabled"
+	if ttl := ctx.GetSystem().GetMemory().TTL(); ttl > 0 {
+		ttlStr = fmt.Sprintf("after %s idle", formatDuration(ttl))
 	}
 
-	// Format capacity
-	capacityStr := "unlimited"
-	if metadata.MaxHistoryTokens > 0 {
-		capacityStr = fmt.Sprintf("%.1f%% of %d", percentage, metadata.MaxHistoryTokens)
+	usage, hasUsage := snap.Usage, snap.HasUsage
+	if !hasUsage && snap.Exists && len(snap.Messages) > 0 {
+		usage, hasUsage = core.PeekConversationUsage(ctx)
+	}
+	compacted := snap.Compacted
+
+	contextStr := "no completed request"
+	if hasUsage {
+		contextStr = fmt.Sprintf("~%d tokens (no configured limit)", usage.EstimatedTokens)
+		if usage.Budget > 0 {
+			contextStr = fmt.Sprintf("~%d/%d tokens", usage.EstimatedTokens, usage.Budget)
+		}
+		if usage.Compacted || compacted {
+			contextStr += " (older exchanges compacted)"
+		}
+	} else if compacted {
+		contextStr = "no completed request (older exchanges compacted)"
 	}
 
 	// Build response in simple format
 	response := fmt.Sprintf(
-		"token input: %d, "+
-			"token output: %d, "+
-			"context capacity: %s, "+
-			"messages: %d (user: %d, assistant: %d, tool: %d), "+
+		"total token input: %d, "+
+			"total token output: %d, "+
+			"last completed input: %s, "+
+			"stored messages: %d (user: %d, assistant: %d, tool: %d), "+
 			"participants: %d, "+
-			"ttl: %s",
+			"idle expiry: %s",
 		totalInputTokens,
 		totalOutputTokens,
-		capacityStr,
-		len(history),
-		messageCounts[string(messages.MessageRoleUser)],
-		messageCounts[string(messages.MessageRoleAssistant)],
-		messageCounts[string(messages.MessageRoleTool)],
+		contextStr,
+		storedMessages,
+		counts[string(messages.MessageRoleUser)],
+		counts[string(messages.MessageRoleAssistant)],
+		counts[string(messages.MessageRoleTool)],
 		len(participants),
 		ttlStr,
 	)

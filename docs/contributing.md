@@ -5,7 +5,7 @@ This guide provides an overview of the codebase and instructions for common modi
 ## Project Structure
 
 -   **`cmd/soulshack/`**: Application entry point (`main.go`).
--   **`internal/behaviors/`**: Event-driven behaviors (URL watcher, op watcher, addressed/non-addressed chat).
+-   **`internal/behaviors/`**: Event-driven behaviors (addressed/non-addressed chat, YAML agent triggers, join greeting, nick and channel error handling).
 -   **`internal/bot/`**: Core bot runtime, system initialization, and behavior registration.
 -   **`internal/commands/`**: Implementation of IRC commands (e.g., `/help`, `/tools`).
 -   **`internal/config/`**: Configuration loading and validation.
@@ -24,10 +24,11 @@ This guide provides an overview of the codebase and instructions for common modi
 
     func (c *MyCommand) Name() string { return "/mycommand" }
     func (c *MyCommand) AdminOnly() bool { return false }
-    func (c *MyCommand) Execute(ctx irc.ChatContextInterface) {
-        ctx.Reply("Hello from MyCommand!")
+    func (c *MyCommand) Execute(turn *core.Turn) {
+        turn.Reply("Hello from MyCommand!")
     }
     ```
+    `*core.Turn` is the IRC context plus `turn.Conversation`.
 3.  **Register the command** in `internal/bot/run.go`:
     ```go
     cmdRegistry.Register(&commands.MyCommand{})

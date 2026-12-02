@@ -3,65 +3,131 @@ package irc
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/alexschlessinger/pollytool/schema"
 	"github.com/alexschlessinger/pollytool/tools"
+
+	"pkdindustries/soulshack/internal/core"
 )
 
-type contextKey string
-
-const kContextKey contextKey = "irc_context"
-
 func GetIRCContext(ctx context.Context) (ChatContextInterface, error) {
-	if chatCtx, ok := ctx.Value(kContextKey).(ChatContextInterface); ok {
+	if chatCtx, ok := core.ChatFromContext(ctx); ok {
 		return chatCtx, nil
 	}
 	return nil, fmt.Errorf("no IRC context available")
 }
 
-// InjectContext stores the IRC context for tools to retrieve.
-// This must be used (rather than direct context.WithValue) to ensure
-// the correct key type is used.
-func InjectContext(ctx context.Context, chatCtx ChatContextInterface) context.Context {
-	return context.WithValue(ctx, kContextKey, chatCtx)
+// targetProvider is implemented by ChatContext to expose the originating channel or PM nick.
+type targetProvider interface {
+	GetTarget() string
 }
 
-func isBotOpped(ctx ChatContextInterface) bool {
-	channel := ctx.GetConfig().Server.Channel
+// activeChannel returns the channel targeted by the current turn when it originated in a
+// channel, falling back to the configured default channel for PMs or mocks without GetTarget.
+func activeChannel(ctx ChatContextInterface) string {
+	if tp, ok := ctx.(targetProvider); ok {
+		if target := tp.GetTarget(); IsChannel(target) {
+			return target
+		}
+	}
+	cfg := ctx.GetConfig()
+	if !ctx.IsPrivate() {
+		if key := ctx.GetConversationKey(); IsChannel(key) {
+			if cfg != nil && cfg.Server != nil && strings.EqualFold(key, cfg.Server.Channel) {
+				return cfg.Server.Channel
+			}
+			return key
+		}
+	}
+	if cfg != nil && cfg.Server != nil {
+		return cfg.Server.Channel
+	}
+	return ""
+}
+
+func serverCaseMapping(ctx ChatContextInterface) string {
+	if cm, ok := ctx.GetServerOption("CASEMAPPING"); ok {
+		return cm
+	}
+	return "rfc1459"
+}
+
+func isBotOpped(ctx ChatContextInterface, channel string) bool {
+	if channel == "" {
+		return false
+	}
 	botNick := ctx.GetBotNick()
+	if botNick == "" {
+		return false
+	}
 
 	users := ctx.GetChannelUsers(channel)
 	if users == nil {
 		return false
 	}
 
+	caseMapping := serverCaseMapping(ctx)
+	foldedBot := FoldNick(botNick, caseMapping)
 	for _, user := range users {
-		if user.Nick == botNick {
+		if FoldNick(user.Nick, caseMapping) == foldedBot {
 			return user.IsOp
 		}
 	}
 	return false
 }
 
-// validateAdminOp validates admin permissions and bot op status.
-// Returns (ctx, "", nil) on success, (nil, denial-msg, nil) on policy denial,
-// or (nil, "", err) on context/lookup error.
-func validateAdminOp(ctx context.Context) (ChatContextInterface, string, error) {
+func isChannelMember(ctx ChatContextInterface, channel, nick string) bool {
+	if channel == "" || nick == "" {
+		return false
+	}
+	users := ctx.GetChannelUsers(channel)
+	if len(users) == 0 {
+		return false
+	}
+	caseMapping := serverCaseMapping(ctx)
+	foldedNick := FoldNick(nick, caseMapping)
+	for _, user := range users {
+		if FoldNick(user.Nick, caseMapping) == foldedNick {
+			return true
+		}
+	}
+	return false
+}
+
+// canQueryChannelState ensures arbitrary PM callers who are neither admins nor verified
+// members of channel cannot query channel rosters, modes, or cached channel hostmasks.
+func canQueryChannelState(ctx ChatContextInterface, channel string) bool {
+	if !ctx.IsPrivate() {
+		return true
+	}
+	if ctx.IsAdmin() {
+		return true
+	}
+	return isChannelMember(ctx, channel, ctx.GetSource())
+}
+
+// validateAdminOp validates admin permissions and bot op status in the active channel.
+// Returns (ctx, channel, "", nil) on success, (nil, "", denial-msg, nil) on policy denial,
+// or (nil, "", "", err) on context/lookup error.
+func validateAdminOp(ctx context.Context) (ChatContextInterface, string, string, error) {
 	chatCtx, err := GetIRCContext(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	if !chatCtx.IsAdmin() {
-		return nil, "You are not authorized to use this tool", nil
+	if len(chatCtx.GetConfig().Bot.Admins) == 0 || !chatCtx.IsAdmin() {
+		return nil, "", "You are not authorized to use this tool", nil
 	}
-	if !isBotOpped(chatCtx) {
-		return nil, "Bot does not have operator status in the channel", nil
+	channel := activeChannel(chatCtx)
+	if !isBotOpped(chatCtx, channel) {
+		return nil, "", "Bot does not have operator status in the channel", nil
 	}
-	return chatCtx, "", nil
+	return chatCtx, channel, "", nil
 }
 
 func validateContext(ctx context.Context) (ChatContextInterface, error) {
@@ -75,22 +141,196 @@ func validateContext(ctx context.Context) (ChatContextInterface, error) {
 	return chatCtx, nil
 }
 
-// RegisterIRCTools registers IRC tools as native tools with polly's registry
-func RegisterIRCTools(registry *tools.ToolRegistry) {
-	factories := map[string]func() tools.Tool{
-		"irc__op":         newIrcOpTool,
-		"irc__kick":       newIrcKickTool,
-		"irc__ban":        newIrcBanTool,
-		"irc__topic":      newIrcTopicTool,
-		"irc__action":     newIrcActionTool,
-		"irc__mode_set":   newIrcModeSetTool,
-		"irc__mode_query": newIrcModeQueryTool,
-		"irc__invite":     newIrcInviteTool,
-		"irc__names":      newIrcNamesTool,
-		"irc__whois":      newIrcWhoisTool,
+// validateBanTarget rejects empty targets, control/whitespace characters, and overly broad
+// wildcard-only masks (such as "*", "*!*@*", "*!*@*.*", or "?*!*@*").
+func validateBanTarget(target string) error {
+	if target == "" {
+		return fmt.Errorf("ban target cannot be empty")
 	}
-	for name, f := range factories {
-		registry.RegisterNative(name, f)
+	if strings.IndexFunc(target, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return fmt.Errorf("ban target cannot contain whitespace or control characters")
+	}
+	if isOverlyBroadBanMask(target) {
+		return fmt.Errorf("ban target %q is overly broad", target)
+	}
+	return nil
+}
+
+func isOverlyBroadBanMask(mask string) bool {
+	if strings.ContainsAny(mask, "!@") {
+		nick, rest, hasBang := strings.Cut(mask, "!")
+		if !hasBang {
+			// user@host without a nick: servers store it as *!user@host.
+			user, host, _ := strings.Cut(mask, "@")
+			return !hasSpecificMaskChars(strings.TrimPrefix(user, "~"), false) && !hasSpecificMaskChars(host, true)
+		}
+		user, host, hasAt := strings.Cut(rest, "@")
+		if !hasAt {
+			// nick!user without a host: servers store it as nick!user@*.
+			return !hasSpecificMaskChars(nick, false) && !hasSpecificMaskChars(strings.TrimPrefix(rest, "~"), false)
+		}
+		if hasSpecificMaskChars(nick, false) {
+			return false
+		}
+		if hasSpecificMaskChars(strings.TrimPrefix(user, "~"), false) {
+			return false
+		}
+		if hasSpecificMaskChars(host, true) {
+			return false
+		}
+		return true
+	}
+	return !hasSpecificMaskChars(mask, false)
+}
+
+// modeTakesParam reports whether a channel mode flag consumes a parameter when added or removed,
+// consulting ISUPPORT PREFIX/CHANMODES when available and falling back to standard IRC mode arities.
+func modeTakesParam(ctx ChatContextInterface, flag rune, adding bool) bool {
+	if ctx != nil {
+		if prefix, ok := ctx.GetServerOption("PREFIX"); ok {
+			if modes, _, ok := strings.Cut(strings.TrimPrefix(prefix, "("), ")"); ok && strings.ContainsRune(modes, flag) {
+				return true
+			}
+		}
+		if chanmodes, ok := ctx.GetServerOption("CHANMODES"); ok {
+			groups := strings.Split(chanmodes, ",")
+			if len(groups) > 0 && strings.ContainsRune(groups[0], flag) {
+				return true
+			}
+			if len(groups) > 1 && strings.ContainsRune(groups[1], flag) {
+				return true
+			}
+			if len(groups) > 2 && strings.ContainsRune(groups[2], flag) {
+				return adding
+			}
+			if len(groups) > 3 && strings.ContainsRune(groups[3], flag) {
+				return false
+			}
+		}
+	}
+	switch flag {
+	case 'b', 'e', 'I', 'q', 'k', 'o', 'v', 'h', 'a':
+		return true
+	case 'l', 'j', 'f', 'F', 'L':
+		return adding
+	default:
+		return false
+	}
+}
+
+// addedBanParams maps MODE flags to their positional parameters and returns only the
+// parameters that belong to an added ban (+b; a missing sign means '+').
+func addedBanParams(ctx ChatContextInterface, flags string, params []string) []string {
+	type modeChange struct {
+		flag   rune
+		adding bool
+	}
+	var paramFlags []modeChange
+	adding := true
+	for _, r := range flags {
+		switch r {
+		case '+':
+			adding = true
+		case '-':
+			adding = false
+		default:
+			if modeTakesParam(ctx, r, adding) {
+				paramFlags = append(paramFlags, modeChange{flag: r, adding: adding})
+			}
+		}
+	}
+
+	var banParams []string
+	paramIdx := 0
+	for i, mc := range paramFlags {
+		remainingNeeded := len(paramFlags) - i
+		remainingParams := len(params) - paramIdx
+		if remainingParams <= 0 {
+			break
+		}
+		// Some servers allow -k without supplying the old key; when fewer params than
+		// flags were provided, don't let -k swallow a subsequent +b parameter.
+		if mc.flag == 'k' && !mc.adding && remainingParams < remainingNeeded {
+			continue
+		}
+		if mc.flag == 'b' && mc.adding {
+			banParams = append(banParams, params[paramIdx])
+		}
+		paramIdx++
+	}
+	return banParams
+}
+
+func hasSpecificMaskChars(part string, isHost bool) bool {
+	for _, r := range part {
+		switch r {
+		case '*', '?':
+			continue
+		case '.', ':':
+			if isHost {
+				continue
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// ircTool flags tools that act on the channel; those are withheld from child
+// agents. Kept beside the definitions so new tools can't skip the flag.
+type ircTool struct {
+	new  func() tools.Tool
+	acts bool
+}
+
+var ircTools = map[string]ircTool{
+	"irc__op":         {newIrcOpTool, true},
+	"irc__kick":       {newIrcKickTool, true},
+	"irc__ban":        {newIrcBanTool, true},
+	"irc__topic":      {newIrcTopicTool, true},
+	"irc__action":     {newIrcActionTool, true},
+	"irc__mode_set":   {newIrcModeSetTool, true},
+	"irc__invite":     {newIrcInviteTool, true},
+	"irc__mode_query": {newIrcModeQueryTool, false},
+	"irc__names":      {newIrcNamesTool, false},
+	"irc__whois":      {newIrcWhoisTool, false},
+}
+
+// ChannelWriteTools returns the names of channel-acting IRC tools, sorted.
+func ChannelWriteTools() []string {
+	names := make([]string, 0, len(ircTools))
+	for name, tool := range ircTools {
+		if tool.acts {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// channelWriteTool tags channel-acting IRC tools via core.ChannelWriteTool so
+// downstream packages (such as internal/llm) can filter them without importing internal/irc.
+type channelWriteTool struct {
+	tools.Tool
+}
+
+func (channelWriteTool) WritesChannel() bool { return true }
+
+var _ core.ChannelWriteTool = channelWriteTool{}
+
+// RegisterIRCTools registers IRC tool factories with polly's registry (opt-in via --tool).
+func RegisterIRCTools(registry *tools.ToolRegistry) {
+	for name, tool := range ircTools {
+		factory := tool.new
+		if tool.acts {
+			base := factory
+			factory = func() tools.Tool {
+				return channelWriteTool{Tool: base()}
+			}
+		}
+		registry.RegisterNative(name, factory)
 	}
 }
 
@@ -104,11 +344,10 @@ func newIrcOpTool() tools.Tool {
 		},
 		Required: []string{"users", "grant"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
-			chatCtx, msg, err := validateAdminOp(ctx)
+			chatCtx, channel, msg, err := validateAdminOp(ctx)
 			if err != nil || msg != "" {
 				return msg, err
 			}
-
 			users := args.StringSlice("users")
 			if len(users) == 0 {
 				return "", fmt.Errorf("users must be a non-empty array of strings")
@@ -119,7 +358,6 @@ func newIrcOpTool() tools.Tool {
 				mode = "+o"
 			}
 
-			channel := chatCtx.GetConfig().Server.Channel
 			for _, nick := range users {
 				if err := ctx.Err(); err != nil {
 					return "", err
@@ -144,7 +382,7 @@ func newIrcKickTool() tools.Tool {
 		},
 		Required: []string{"users", "reason"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
-			chatCtx, msg, err := validateAdminOp(ctx)
+			chatCtx, channel, msg, err := validateAdminOp(ctx)
 			if err != nil || msg != "" {
 				return msg, err
 			}
@@ -155,7 +393,6 @@ func newIrcKickTool() tools.Tool {
 			}
 			reason := args.String("reason")
 
-			channel := chatCtx.GetConfig().Server.Channel
 			for _, nick := range users {
 				if err := ctx.Err(); err != nil {
 					return "", err
@@ -180,12 +417,15 @@ func newIrcBanTool() tools.Tool {
 		},
 		Required: []string{"target", "ban"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
-			chatCtx, msg, err := validateAdminOp(ctx)
+			chatCtx, channel, msg, err := validateAdminOp(ctx)
 			if err != nil || msg != "" {
 				return msg, err
 			}
 
-			target := args.String("target")
+			target := strings.TrimSpace(args.String("target"))
+			if err := validateBanTarget(target); err != nil {
+				return "", err
+			}
 			ban := args.Bool("ban")
 
 			action := "Unbanned"
@@ -193,11 +433,11 @@ func newIrcBanTool() tools.Tool {
 				action = "Banned"
 			}
 
-			// If target doesn't contain wildcards or !, assume it's a nick and convert to hostmask.
+			// If target doesn't contain wildcards or !/@, assume it's a nick and convert to hostmask.
 			// Prefer *!ident@host (specific) over *!*@host (banning everyone on the host).
 			banMask := target
-			if !strings.Contains(target, "!") && !strings.Contains(target, "*") {
-				if user := chatCtx.GetUser(target); user != nil {
+			if !strings.ContainsAny(target, "!@*?") {
+				if user := chatCtx.GetUser(target); user != nil && user.Ident != "" && user.Host != "" {
 					banMask = fmt.Sprintf("*!%s@%s", user.Ident, user.Host)
 					chatCtx.GetLogger().Info("irc_ban_lookup", "target", target, "ident", user.Ident, "host", user.Host, "ban_mask", banMask, "found", true)
 				} else {
@@ -206,7 +446,10 @@ func newIrcBanTool() tools.Tool {
 				}
 			}
 
-			channel := chatCtx.GetConfig().Server.Channel
+			if err := validateBanTarget(banMask); err != nil {
+				return "", err
+			}
+
 			if ban {
 				chatCtx.Ban(channel, banMask)
 			} else {
@@ -228,13 +471,12 @@ func newIrcTopicTool() tools.Tool {
 		},
 		Required: []string{"topic"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
-			chatCtx, msg, err := validateAdminOp(ctx)
+			chatCtx, channel, msg, err := validateAdminOp(ctx)
 			if err != nil || msg != "" {
 				return msg, err
 			}
 
 			topic := args.String("topic")
-			channel := chatCtx.GetConfig().Server.Channel
 			chatCtx.Topic(channel, topic)
 
 			chatCtx.GetLogger().Info("irc_topic", "channel", channel, "topic", topic)
@@ -246,7 +488,7 @@ func newIrcTopicTool() tools.Tool {
 func newIrcActionTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__action",
-		Desc: "Send an action message to the IRC channel",
+		Desc: "Send an action message to the current IRC conversation",
 		Params: schema.Params{
 			"message": schema.S("The action message to send"),
 		},
@@ -258,10 +500,14 @@ func newIrcActionTool() tools.Tool {
 			}
 
 			message := args.String("message")
-			channel := chatCtx.GetConfig().Server.Channel
-			chatCtx.SendAction(channel, message)
+			if strings.TrimSpace(message) == "" {
+				return "", fmt.Errorf("action message cannot be empty")
+			}
 
-			chatCtx.GetLogger().Info("irc_action", "message", message)
+			// Always target the originating conversation (channel or PM), never a hardcoded channel.
+			chatCtx.ReplyAction(message)
+
+			chatCtx.GetLogger().Info("irc_action", "message", message, "private", chatCtx.IsPrivate())
 			return fmt.Sprintf("* %s", message), nil
 		},
 	}
@@ -276,7 +522,7 @@ func newIrcModeSetTool() tools.Tool {
 		},
 		Required: []string{"modes"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
-			chatCtx, msg, err := validateAdminOp(ctx)
+			chatCtx, channel, msg, err := validateAdminOp(ctx)
 			if err != nil || msg != "" {
 				return msg, err
 			}
@@ -290,7 +536,13 @@ func newIrcModeSetTool() tools.Tool {
 			modeFlags := parts[0]
 			modeParams := parts[1:]
 
-			channel := chatCtx.GetConfig().Server.Channel
+			// irc__ban's guard must not be bypassable by setting +b here instead.
+			for _, param := range addedBanParams(chatCtx, modeFlags, modeParams) {
+				if isOverlyBroadBanMask(param) {
+					return "", fmt.Errorf("ban target %q is overly broad", param)
+				}
+			}
+
 			if len(modeParams) > 0 {
 				chatCtx.SetMode(channel, modeFlags, modeParams...)
 			} else {
@@ -314,9 +566,12 @@ func newIrcModeQueryTool() tools.Tool {
 				return "", err
 			}
 
-			channel := chatCtx.GetConfig().Server.Channel
-			ch := chatCtx.GetChannel(channel)
+			channel := activeChannel(chatCtx)
+			if !canQueryChannelState(chatCtx, channel) {
+				return "You are not authorized to query channel modes from a private message", nil
+			}
 
+			ch := chatCtx.GetChannel(channel)
 			if ch == nil {
 				return fmt.Sprintf("Channel %s not found in state (not joined yet?)", channel), nil
 			}
@@ -341,7 +596,7 @@ func newIrcInviteTool() tools.Tool {
 		},
 		Required: []string{"users"},
 		Run: func(ctx context.Context, args tools.Args) (string, error) {
-			chatCtx, msg, err := validateAdminOp(ctx)
+			chatCtx, channel, msg, err := validateAdminOp(ctx)
 			if err != nil || msg != "" {
 				return msg, err
 			}
@@ -351,7 +606,6 @@ func newIrcInviteTool() tools.Tool {
 				return "", fmt.Errorf("users must be a non-empty array of strings")
 			}
 
-			channel := chatCtx.GetConfig().Server.Channel
 			for _, user := range users {
 				if err := ctx.Err(); err != nil {
 					return "", err
@@ -377,9 +631,12 @@ func newIrcNamesTool() tools.Tool {
 				return "", err
 			}
 
-			channel := chatCtx.GetConfig().Server.Channel
-			users := chatCtx.GetChannelUsers(channel)
+			channel := activeChannel(chatCtx)
+			if !canQueryChannelState(chatCtx, channel) {
+				return "You are not authorized to query the channel user list from a private message", nil
+			}
 
+			users := chatCtx.GetChannelUsers(channel)
 			if users == nil {
 				return fmt.Sprintf("Channel %s not found in state (not joined yet?)", channel), nil
 			}
@@ -417,6 +674,11 @@ func newIrcWhoisTool() tools.Tool {
 			chatCtx, err := validateContext(ctx)
 			if err != nil {
 				return "", err
+			}
+
+			channel := activeChannel(chatCtx)
+			if !canQueryChannelState(chatCtx, channel) {
+				return "You are not authorized to query user information from a private message", nil
 			}
 
 			nick := args.String("nick")

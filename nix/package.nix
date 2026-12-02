@@ -1,15 +1,17 @@
 {
   lib,
-  buildGoModule,
+  buildGoApplication,
   bash,
 }:
 
-buildGoModule {
+buildGoApplication {
   pname = "soulshack";
   # A constant, not the commit: the version is part of this derivation's
-  # name and of its dependency fetch's, so a commit hash here would download
-  # every dependency again and rebuild on every commit, source changed or not.
+  # name, so a commit hash here would rebuild on every commit, source changed
+  # or not.
   version = "0";
+
+  modules = ../gomod2nix.toml;
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -22,11 +24,9 @@ buildGoModule {
     ];
   };
 
-  vendorHash = "sha256-Dm14V8CtI0c2dJFj1FjuUVtGAyrjcsOLX7s0zuY6gI8=";
-
   subPackages = [ "cmd/soulshack" ];
 
-  env.CGO_ENABLED = 0;
+  CGO_ENABLED = 0;
   ldflags = [
     "-s"
     "-w"

@@ -36,20 +36,26 @@ model: anthropic/claude-sonnet-4-5-20250929
 # anthropickey: sk-ant-xxxxx     # Or use SOULSHACK_ANTHROPICKEY env var
 # openaikey: sk-xxxxx            # Or use SOULSHACK_OPENAIKEY env var
 # geminikey: AIzaxxxxx           # Or use SOULSHACK_GEMINIKEY env var
+# deepseekkey: sk-xxxxx          # Or use SOULSHACK_DEEPSEEKKEY env var
+# openrouterkey: sk-or-xxxxx     # Or use SOULSHACK_OPENROUTERKEY env var
+# huggingfacekey: hf_xxxxx       # Or use SOULSHACK_HUGGINGFACEKEY env var
 
 # Custom API endpoints
-# openaiurl: https://api.openai.com/v1  # For OpenAI-compatible APIs
+# openaiurl: https://api.openai.com/v1  # openai/ models only
 # ollamaurl: http://localhost:11434     # Default for Ollama
 # ollamakey: xxxxx                      # Bearer token for secured Ollama endpoints
 
 # Generation parameters
 maxtokens: 20000                # Maximum response length
 temperature: 1.0                # 0.0-2.0, higher = more creative
-# top_p: 1.0                    # 0.0-1.0, nucleus sampling parameter
+# topp: 0                       # Nucleus sampling top_p, 0-1 (0 = provider default; alias: top_p)
+# topk: 0                       # Sample from k likeliest tokens (0 = provider default; alias: top_k)
+# minp: 0                       # Min-p sampling floor, 0-1 (0 = provider default; alias: min_p)
+# presencepenalty: 0            # Presence penalty, -2 to 2 (0 = provider default; alias: presence_penalty)
 # apitimeout: 5m                # API request timeout
 
 # Thinking/reasoning mode for models that support it (Claude, o1, DeepSeek, etc.)
-# thinkingeffort: off           # off, low, medium, high (default: off)
+# effort: off                   # off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget (default: off; alias: thinkingeffort)
 
 # ============================================================================
 # BOT BEHAVIOR
@@ -77,7 +83,8 @@ greeting: wave hello
 # ============================================================================
 
 sessionduration: 30m           # Clear context after idle time (default: 10m)
-maxcontext: 100000              # Max tokens to keep in context (default: 100000)
+maxcontext: 100000              # Max tokens per request (default: 0, unlimited)
+# sessiondb: soulshack.db       # Persist conversations (default: in memory)
 # chunkmax: 350                  # Max chars per IRC message
 
 # ============================================================================
@@ -88,6 +95,7 @@ maxcontext: 100000              # Max tokens to keep in context (default: 100000
 # Shell scripts: provide direct path to executable
 # MCP servers: provide path to JSON config file
 # Native tools: use irc__ prefix (e.g., irc__op)
+# sandbox: true                    # Run shell/bash/MCP tools inside platform sandbox (default: true)
 tool:
   - examples/tools/datetime.sh     # Shell script for date/time queries
 
@@ -130,6 +138,82 @@ tool:
 # }
 #
 # Multi-server configs: use config.json#servername to select a specific server
+
+# ============================================================================
+# AGENTS (YAML TRIGGERS & DELEGATION PRESETS)
+# ============================================================================
+#
+# Configure specialized agents that react to IRC events (privmsg, join, mode,
+# topic) and/or act as named presets for spawn_agent (when subagents: true).
+# Omitting "tools" gives an agent ZERO tools (fail-closed). Pass normal tool
+# paths (shell scripts or MCP JSON configs) just like top-level "tool:"; exact
+# tool names and path.Match globs are also supported when narrowing to specific
+# tools (channel-write IRC tools and spawn_agent are always excluded).
+#
+# agents:
+#   url-watcher:
+#     description: "Summarize shared URLs in channel"
+#     model: "anthropic/claude-haiku-4-5"
+#     prompt: "Summarize the linked page in one short IRC line with no markdown."
+#     tools:
+#       - examples/mcp/fetch.json
+#     timeout: "45s"
+#     max_concurrent: 2
+#     rate_limit: "4/10s"
+#     memory: "scratch"          # scratch (default) | channel
+#     reply: "direct"            # relay (default) | direct | silent
+#     delegate: false            # trigger-only; cannot be called via spawn_agent
+#     triggers:
+#       - event: "privmsg"
+#         match: "^https?://[^\\s]+"
+#         addressed: false
+#
+#   op-watcher:
+#     description: "Acknowledge being opped or deopped"
+#     prompt: "Acknowledge the operator status change in one short IRC line with no markdown."
+#     timeout: "30s"
+#     memory: "channel"
+#     reply: "direct"
+#     delegate: false
+#     triggers:
+#       - event: "mode"
+#         mode: "+o"
+#         target_self: true
+#       - event: "mode"
+#         mode: "-o"
+#         target_self: true
+#
+#   github-pr:
+#     description: "Summarize GitHub pull request links"
+#     model: "anthropic/claude-sonnet-4-5-20250929"
+#     prompt: "Inspect the referenced pull request and summarize status, author, and diff in 1-2 IRC lines."
+#     # Narrow a broad MCP server (loaded in top-level "tool:") to specific read-only tools:
+#     tools:
+#       - "github__get_pull_request"
+#       - "github__list_pull_request_files"
+#     timeout: "60s"
+#     memory: "scratch"
+#     reply: "direct"
+#     triggers:
+#       - event: "privmsg"
+#         match: "https://github\\.com/[^/]+/[^/]+/pull/[0-9]+"
+#         fallthrough: true      # still let later behaviors/chat handle the message
+#
+#   researcher:
+#     description: "Deep multi-step web and codebase research"
+#     model: "anthropic/claude-sonnet-4-5-20250929"
+#     effort: "medium"
+#     prompt: "Investigate the topic thoroughly using your allowed tools and return concise findings."
+#     tools:
+#       - examples/mcp/fetch.json
+#       - examples/tools/perplexity.sh
+#     timeout: "3m"
+#     memory: "scratch"
+#     reply: "relay"
+#     delegate: true             # usable via spawn_agent(agent="researcher", ...)
+#     triggers:
+#       - command: "!research"
+#         channels: ["#soulshack"]
 
 # ============================================================================
 # DEBUGGING
