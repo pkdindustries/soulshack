@@ -162,7 +162,7 @@ func TestCreateAgentWithAStoreOffersPollyBuiltins(t *testing.T) {
 	for _, tool := range offered {
 		names[tool.GetName()] = true
 	}
-	for _, builtin := range polly.ReadOnlyBuiltinNames() {
+	for _, builtin := range readOnlyBuiltinNames() {
 		if !names[builtin] {
 			t.Errorf("agent did not offer polly built-in %s; got %v", builtin, names)
 		}

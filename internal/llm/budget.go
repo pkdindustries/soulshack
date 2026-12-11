@@ -151,7 +151,7 @@ func derivedExactView(reg *tools.ToolRegistry, list []tools.Tool) (*tools.ToolRe
 func contextFloorForRegistry(registry *tools.ToolRegistry, prompt string, includeBuiltins, disableTools bool, model string) int {
 	builtins := []string{}
 	if includeBuiltins && !disableTools {
-		builtins = llm.ReadOnlyBuiltinNames()
+		builtins = readOnlyBuiltinNames()
 	}
 	floor, err := llm.EstimateContextFloor(llm.ContextFloorOptions{
 		Registry:      registry,

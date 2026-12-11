@@ -89,7 +89,7 @@ func (p *PollyLLM) RunSubagent(ctx context.Context, spec core.SubagentSpec) (res
 		agentCfg.Builtins = []string{}
 	} else {
 		agentCfg.ArtifactStore = spec.Artifacts
-		agentCfg.Builtins = llm.ReadOnlyBuiltinNames()
+		agentCfg.Builtins = readOnlyBuiltinNames()
 	}
 
 	agent := CreateAgent(p.client, registry, agentCfg)

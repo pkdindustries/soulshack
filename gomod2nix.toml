@@ -2,8 +2,8 @@ schema = 3
 
 [mod]
   [mod.'github.com/alexschlessinger/pollytool']
-    version = 'v0.0.0-20261201071056-f8cc2ac627a4'
-    hash = 'sha256-ZsRbDUxSVNT7p70p/Gd2gYRlnjuMe5uEEyHk/gKuZY8='
+    version = 'v0.0.0-20261206073617-f7e1f34cb940'
+    hash = 'sha256-NLXihF6Pgw1oOdKdGintvTwbZDJfVj6UaavGlM3P3Mo='
 
   [mod.'github.com/danwakefield/fnmatch']
     version = 'v0.0.0-20160403171240-cbb64ac3d964'

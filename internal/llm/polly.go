@@ -110,7 +110,7 @@ func (p *PollyLLM) chatCompletionStream(
 			agentCfg.Builtins = []string{}
 		} else {
 			agentCfg.ArtifactStore = turn.Conversation.Artifacts()
-			agentCfg.Builtins = llm.ReadOnlyBuiltinNames()
+			agentCfg.Builtins = readOnlyBuiltinNames()
 		}
 
 		agent := CreateAgent(p.client, registry, agentCfg)
@@ -410,6 +410,12 @@ func reportTurnError(turn *core.Turn, framer core.ChunkWriter, err error) {
 	framer.Flush()
 }
 
+// readOnlyBuiltinNames returns Polly's non-mutating private recall built-ins
+// (omitting restore_artifact, which writes to the host filesystem).
+func readOnlyBuiltinNames() []string {
+	return []string{llm.BuiltinListArtifacts, llm.BuiltinReadArtifact, llm.BuiltinReadTranscript}
+}
+
 // CreateAgent builds an agent over the caller-owned registry. Polly's read-only builtins
 // are installed only with an artifact store and enabled tools; restore_artifact is never
 // installed by default because it writes to the host filesystem.
@@ -417,7 +423,7 @@ func CreateAgent(client llm.LLM, registry *tools.ToolRegistry, config llm.AgentC
 	if config.ArtifactStore == nil || config.DisableTools {
 		config.Builtins = []string{}
 	} else if config.Builtins == nil {
-		config.Builtins = llm.ReadOnlyBuiltinNames()
+		config.Builtins = readOnlyBuiltinNames()
 	}
 	return llm.NewAgent(client, registry, config)
 }
