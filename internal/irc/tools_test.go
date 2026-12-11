@@ -130,6 +130,9 @@ func TestChannelModToolsRequireConfiguredAdmins(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if desc := tc.tool.GetSchema().Description(); !strings.Contains(desc, adminOpToolNote) {
+				t.Fatalf("%s description missing admin authorization note: %q", tc.name, desc)
+			}
 			cfg := mocktest.DefaultTestConfig() // empty Admins
 			chat := mocktest.NewMockContext().WithConfig(cfg).WithAdmin(true).WithSource("alice")
 			chat.ChannelUsers[cfg.Server.Channel] = []core.ChannelUser{{Nick: chat.GetBotNick(), IsOp: true}}

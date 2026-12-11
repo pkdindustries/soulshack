@@ -334,10 +334,14 @@ func RegisterIRCTools(registry *tools.ToolRegistry) {
 	}
 }
 
+// adminOpToolNote tells the model that authorization is enforced in Go by validateAdminOp
+// so it does not refuse admin requests after failing to see @ op status in whois/names.
+const adminOpToolNote = " Bot admin authorization (against the requester's IRC hostmask, independent of channel op status) and bot op status are enforced by the tool itself; call it directly on explicit requests and report any denial it returns rather than trying to verify authorization yourself."
+
 func newIrcOpTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__op",
-		Desc: "Grant or revoke IRC operator status for one or more users",
+		Desc: "Grant or revoke IRC operator status for one or more users." + adminOpToolNote,
 		Params: schema.Params{
 			"users": schema.Strings("List of user nicknames to op/deop"),
 			"grant": schema.Bool("true to grant op, false to revoke"),
@@ -375,7 +379,7 @@ func newIrcOpTool() tools.Tool {
 func newIrcKickTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__kick",
-		Desc: "Kick one or more users from the IRC channel",
+		Desc: "Kick one or more users from the IRC channel." + adminOpToolNote,
 		Params: schema.Params{
 			"users":  schema.Strings("List of user nicknames to kick"),
 			"reason": schema.S("The reason for kicking"),
@@ -410,7 +414,7 @@ func newIrcKickTool() tools.Tool {
 func newIrcBanTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__ban",
-		Desc: "Ban or unban a user from the IRC channel",
+		Desc: "Ban or unban a user from the IRC channel." + adminOpToolNote,
 		Params: schema.Params{
 			"target": schema.S("The nick or hostmask to ban/unban"),
 			"ban":    schema.Bool("true to ban, false to unban"),
@@ -465,7 +469,7 @@ func newIrcBanTool() tools.Tool {
 func newIrcTopicTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__topic",
-		Desc: "Set the IRC channel topic",
+		Desc: "Set the IRC channel topic." + adminOpToolNote,
 		Params: schema.Params{
 			"topic": schema.S("The new topic for the channel"),
 		},
@@ -516,7 +520,7 @@ func newIrcActionTool() tools.Tool {
 func newIrcModeSetTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__mode_set",
-		Desc: "Set or unset channel-wide modes like +m (moderated), +t (topic protection), +n (no external messages), +i (invite only), +k (channel key), +l (user limit)",
+		Desc: "Set or unset channel-wide modes like +m (moderated), +t (topic protection), +n (no external messages), +i (invite only), +k (channel key), +l (user limit)." + adminOpToolNote,
 		Params: schema.Params{
 			"modes": schema.S("The mode string to set, e.g., '+m', '-t', '+mnt', '+k password', '+l 50'"),
 		},
@@ -590,7 +594,7 @@ func newIrcModeQueryTool() tools.Tool {
 func newIrcInviteTool() tools.Tool {
 	return &tools.Func{
 		Name: "irc__invite",
-		Desc: "Invite one or more users to the IRC channel",
+		Desc: "Invite one or more users to the IRC channel." + adminOpToolNote,
 		Params: schema.Params{
 			"users": schema.Strings("List of user nicknames to invite"),
 		},
