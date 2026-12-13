@@ -138,10 +138,14 @@ func (p *PollyLLM) chatCompletionStream(
 		if resp.Projection.Counted {
 			tokens = resp.Projection.CountedTokens
 		}
+		effectiveBudget := resp.Projection.Budget
+		if effectiveBudget <= 0 {
+			effectiveBudget = req.MaxContextTokens
+		}
 		previous, hadUsage := turn.Conversation.Usage()
 		usage := memory.ContextUsage{
 			EstimatedTokens: tokens,
-			Budget:          req.MaxContextTokens,
+			Budget:          effectiveBudget,
 			Compacted:       previous.Compacted || summarized(resp.AllMessages),
 		}
 		// A zero-tool turn (relay, greeting) sends no tool schemas, so its request is
@@ -154,7 +158,7 @@ func (p *PollyLLM) chatCompletionStream(
 				checkContextUsage(turn, usage)
 			}
 			previous.Compacted = usage.Compacted
-			previous.Budget = req.MaxContextTokens
+			previous.Budget = effectiveBudget
 			turn.Conversation.SetUsage(previous)
 			return
 		}

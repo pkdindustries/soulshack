@@ -95,9 +95,10 @@ func TestConfigFieldsRejectWithExplanation(t *testing.T) {
 		{"addressed", "maybe", "'true' or 'false'"},
 		{"stream", "maybe", "'true' or 'false'"},
 		{"maxtokens", "many", "valid integer"},
-		// 0 is accepted: it restores the provider default, exactly as startup allows.
+		// 0/off/default are accepted: they restore the provider default, exactly as startup allows.
 		{"maxtokens", "-1", "at least 0"},
-		{"maxcontext", "-5", "at least 0"},
+		{"maxcontext", "0", "positive integer"},
+		{"maxcontext", "-5", "positive integer"},
 		{"chunkmax", "-1", "at least 4"},
 		{"chunkmax", "3", "at least 4"},
 		{"temperature", "hot", "valid float"},
@@ -238,19 +239,40 @@ func TestMaxTokensZeroAccepted(t *testing.T) {
 	sys := mocktest.NewMockSystem(t)
 	ctx := mocktest.NewTurnContext(t, sys, "test").WithAdmin(true)
 
-	ctx.WithArgs("/set", "maxtokens", "0")
-	(&SetCommand{}).Execute(ctx.Turn())
-	if got := ctx.LastReply(); got != "maxtokens set to: 0" {
-		t.Fatalf("/set maxtokens 0 = %q, want %q", got, "maxtokens set to: 0")
-	}
-	if got := sys.GetConfig().Model.MaxTokens; got != 0 {
-		t.Fatalf("Model.MaxTokens = %d, want 0", got)
+	for _, val := range []string{"0", "off", "default"} {
+		ctx.WithArgs("/set", "maxtokens", val)
+		(&SetCommand{}).Execute(ctx.Turn())
+		if got := ctx.LastReply(); got != "maxtokens set to: default" {
+			t.Fatalf("/set maxtokens %s = %q, want %q", val, got, "maxtokens set to: default")
+		}
+		if got := sys.GetConfig().Model.MaxTokens; got != 0 {
+			t.Fatalf("Model.MaxTokens = %d, want 0", got)
+		}
 	}
 
 	ctx.WithArgs("/get", "maxtokens")
 	(&GetCommand{}).Execute(ctx.Turn())
-	if got := ctx.LastReply(); got != "maxtokens: 0" {
-		t.Fatalf("/get maxtokens = %q, want %q", got, "maxtokens: 0")
+	if got := ctx.LastReply(); got != "maxtokens: default" {
+		t.Fatalf("/get maxtokens = %q, want %q", got, "maxtokens: default")
+	}
+
+	for _, key := range []string{"topp", "topk", "minp", "presencepenalty"} {
+		ctx.WithArgs("/set", key, "off")
+		(&SetCommand{}).Execute(ctx.Turn())
+		if got := ctx.LastReply(); got != key+" set to: default" {
+			t.Fatalf("/set %s off = %q, want %q", key, got, key+" set to: default")
+		}
+	}
+
+	ctx.WithArgs("/set", "sessionduration", "off")
+	(&SetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "sessionduration set to: off" {
+		t.Fatalf("/set sessionduration off = %q, want %q", got, "sessionduration set to: off")
+	}
+	ctx.WithArgs("/get", "sessionduration")
+	(&GetCommand{}).Execute(ctx.Turn())
+	if got := ctx.LastReply(); got != "sessionduration: off" {
+		t.Fatalf("/get sessionduration = %q, want %q", got, "sessionduration: off")
 	}
 }
 

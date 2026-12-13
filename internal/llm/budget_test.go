@@ -82,7 +82,7 @@ func TestCheckContextBudget(t *testing.T) {
 	registry := tools.NewToolRegistry([]tools.Tool{}, tools.WithUnsafeNoSandbox())
 	least := MinContext(cfg, registry)
 
-	for budget, ok := range map[int]bool{0: true, least: true, least - 1: false, 1000: false} {
+	for budget, ok := range map[int]bool{0: false, least: true, least - 1: false, 1000: false} {
 		cfg.Session.MaxContext = budget
 		if err := CheckContextBudget(cfg, registry); (err == nil) != ok {
 			t.Errorf("maxcontext %d (minimum %d): err = %v", budget, least, err)

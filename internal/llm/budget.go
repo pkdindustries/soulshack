@@ -94,17 +94,14 @@ func MinContextFor(cfg *config.Configuration, registry *tools.ToolRegistry, agen
 	return floor + messageFloorTokens + llm.MinToolPageTokens
 }
 
-// CheckContextBudget refuses a maxcontext below MinContext. Zero means unlimited.
+// CheckContextBudget refuses a maxcontext below MinContext.
 func CheckContextBudget(cfg *config.Configuration, registry *tools.ToolRegistry) error {
 	return CheckContextBudgetFor(cfg, registry, nil)
 }
 
-// CheckContextBudgetFor refuses a maxcontext below MinContextFor. Zero means unlimited.
+// CheckContextBudgetFor refuses a maxcontext below MinContextFor.
 func CheckContextBudgetFor(cfg *config.Configuration, registry *tools.ToolRegistry, agentRegistry func(string) *tools.ToolRegistry) error {
 	budget := cfg.Session.MaxContext
-	if budget <= 0 {
-		return nil
-	}
 	if least := MinContextFor(cfg, registry, agentRegistry); budget < least {
 		return fmt.Errorf("maxcontext %d is below %d, the least a turn always fits in with this prompt and these tools", budget, least)
 	}

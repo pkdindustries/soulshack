@@ -49,13 +49,19 @@ func writeYAML(t *testing.T, content string) string {
 }
 
 func TestSessionDurationDefaultsWithSessionDB(t *testing.T) {
-	// Default in-memory mode keeps 10m idle expiry.
+	// Default in-memory mode defaults to off (0) and MaxContext defaults to 100000.
 	inMem := parseConfig(t)
-	if inMem.Session.TTL != 10*time.Minute {
-		t.Fatalf("in-memory default TTL = %s, want 10m", inMem.Session.TTL)
+	if inMem.Session.TTL != 0 {
+		t.Fatalf("in-memory default TTL = %s, want 0 (off)", inMem.Session.TTL)
+	}
+	if inMem.Session.MaxContext != 100000 {
+		t.Fatalf("default MaxContext = %d, want 100000", inMem.Session.MaxContext)
+	}
+	if inMem.Model.MaxTokens != 0 {
+		t.Fatalf("default MaxTokens = %d, want 0 (default)", inMem.Model.MaxTokens)
 	}
 
-	// Persistent --sessiondb defaults to no expiry unless sessionduration is explicitly set.
+	// Persistent --sessiondb also defaults to off (0) unless sessionduration is explicitly set.
 	dbPath := filepath.Join(t.TempDir(), "sessions.db")
 	persisted := parseConfig(t, "--sessiondb", dbPath)
 	if persisted.Session.TTL != 0 {
@@ -228,6 +234,9 @@ api:
 		if cfg.Session.TTL != 30*time.Minute || cfg.Session.MaxContext != 100000 {
 			t.Fatalf("unexpected example config session: %+v", cfg.Session)
 		}
+		if cfg.Model.MaxTokens != 0 {
+			t.Fatalf("example config MaxTokens = %d, want 0 (default)", cfg.Model.MaxTokens)
+		}
 		if len(cfg.Bot.Tools) == 0 {
 			t.Fatal("expected tools loaded from examples/chatbot.yml")
 		}
@@ -257,8 +266,8 @@ server:
 	if !cfg.Bot.Sandbox {
 		t.Fatal("null sandbox should preserve default true")
 	}
-	if cfg.Session.TTL != 10*time.Minute {
-		t.Fatalf("null sessionduration = %s, want default 10m", cfg.Session.TTL)
+	if cfg.Session.TTL != 0 {
+		t.Fatalf("null sessionduration = %s, want default 0 (off)", cfg.Session.TTL)
 	}
 }
 
@@ -395,6 +404,7 @@ func TestConfigurationValidation(t *testing.T) {
 			{"invalid effort", []string{"--effort", "galaxybrain"}, "effort"},
 			{"invalid thinkingeffort alias", []string{"--thinkingeffort", "galaxybrain"}, "effort"},
 			{"negative sessionduration", []string{"--sessionduration", "-1m"}, "sessionduration"},
+			{"zero maxcontext", []string{"--maxcontext", "0"}, "maxcontext"},
 			{"negative maxcontext", []string{"--maxcontext", "-10"}, "maxcontext"},
 			{"invalid admin hostmask", []string{"--admins", "not-a-hostmask"}, "admin hostmask"},
 			{"invalid loglevel", []string{"--loglevel", "trace"}, "loglevel"},
@@ -433,6 +443,57 @@ func TestConfigurationValidation(t *testing.T) {
 		cfg = parseConfig(t, "--chunkmax", "4", "--temperature", "2", "--effort", "high")
 		if cfg.Session.ChunkMax != 4 || cfg.Model.Temperature != 2 || cfg.Model.ThinkingEffort != "high" {
 			t.Fatalf("unexpected upper boundary config: %+v %+v", cfg.Session, cfg.Model)
+		}
+
+		// "off" and "default" keywords work via CLI flags and env vars.
+		cfg = parseConfig(t,
+			"--sessionduration", "off",
+			"--maxtokens", "off",
+			"--topp", "off",
+			"--topk", "default",
+			"--minp", "default",
+			"--presencepenalty", "off",
+		)
+		if cfg.Session.TTL != 0 || cfg.Model.MaxTokens != 0 || cfg.Model.TopP != 0 || cfg.Model.TopK != 0 || cfg.Model.MinP != 0 || cfg.Model.PresencePenalty != 0 {
+			t.Fatalf("off/default CLI flags did not normalize to 0: %+v %+v", cfg.Session, cfg.Model)
+		}
+
+		t.Setenv("SOULSHACK_SESSIONDURATION", "off")
+		t.Setenv("SOULSHACK_MAXTOKENS", "default")
+		t.Setenv("SOULSHACK_TOPP", "default")
+		t.Setenv("SOULSHACK_TOPK", "off")
+		t.Setenv("SOULSHACK_MINP", "off")
+		t.Setenv("SOULSHACK_PRESENCEPENALTY", "default")
+		cfg = parseConfig(t)
+		if cfg.Session.TTL != 0 || cfg.Model.MaxTokens != 0 || cfg.Model.TopP != 0 || cfg.Model.TopK != 0 || cfg.Model.MinP != 0 || cfg.Model.PresencePenalty != 0 {
+			t.Fatalf("off/default env vars did not normalize to 0: %+v %+v", cfg.Session, cfg.Model)
+		}
+
+		// YAML "off" and "default" work for top-level, nested, and agent fields.
+		yamlPath := writeYAML(t, `
+session:
+  sessionduration: off
+model:
+  maxtokens: default
+  topp: off
+  topk: default
+  minp: off
+  presencepenalty: default
+agents:
+  helper:
+    prompt: "help"
+    max_tokens: off
+    top_p: default
+    top_k: off
+    min_p: default
+    presence_penalty: off
+`)
+		cfg = parseConfig(t, "--config", yamlPath)
+		if cfg.Session.TTL != 0 || cfg.Model.MaxTokens != 0 || cfg.Model.TopP != 0 || cfg.Model.TopK != 0 || cfg.Model.MinP != 0 || cfg.Model.PresencePenalty != 0 {
+			t.Fatalf("off/default YAML fields did not normalize to 0: %+v %+v", cfg.Session, cfg.Model)
+		}
+		if len(cfg.Agents) != 1 || cfg.Agents[0].MaxTokens != 0 || *cfg.Agents[0].TopP != 0 || *cfg.Agents[0].TopK != 0 || *cfg.Agents[0].MinP != 0 || *cfg.Agents[0].PresencePenalty != 0 {
+			t.Fatalf("off/default agent YAML fields did not normalize to 0: %+v", cfg.Agents)
 		}
 	})
 

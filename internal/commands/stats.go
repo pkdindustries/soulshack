@@ -68,7 +68,7 @@ func (c *StatsCommand) Execute(ctx core.ChatContextInterface) {
 		}
 	}
 
-	ttlStr := "disabled"
+	ttlStr := "off"
 	if ttl := ctx.GetSystem().GetMemory().TTL(); ttl > 0 {
 		ttlStr = fmt.Sprintf("after %s idle", formatDuration(ttl))
 	}

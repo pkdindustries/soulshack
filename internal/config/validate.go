@@ -210,10 +210,10 @@ func ValidateLogFormat(format string) error {
 	}
 }
 
-// ValidateMaxTokens checks that maxtokens is non-negative.
+// ValidateMaxTokens checks that maxtokens is non-negative (off/default/0 = provider default).
 func ValidateMaxTokens(n int) error {
 	if n < 0 {
-		return fmt.Errorf("provide an integer of at least 0, got %d", n)
+		return fmt.Errorf("provide an integer of at least 0 (off/default/0 = provider default), got %d", n)
 	}
 	return nil
 }
@@ -229,43 +229,43 @@ func ValidateTemperature(v float64) error {
 	return nil
 }
 
-// ValidateTopP checks that top_p is finite and in [0, 1] (0 = provider default).
+// ValidateTopP checks that top_p is finite and in [0, 1] (off/default/0 = provider default).
 func ValidateTopP(v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return errors.New("must be a finite number between 0 and 1")
 	}
 	if v < 0 || v > 1 {
-		return fmt.Errorf("provide a float between 0 and 1 (0 = provider default), got %g", v)
+		return fmt.Errorf("provide a float between 0 and 1 (off/default/0 = provider default), got %g", v)
 	}
 	return nil
 }
 
-// ValidateTopK checks that top_k is non-negative (0 = provider default).
+// ValidateTopK checks that top_k is non-negative (off/default/0 = provider default).
 func ValidateTopK(n int) error {
 	if n < 0 {
-		return fmt.Errorf("provide a non-negative integer (0 = provider default), got %d", n)
+		return fmt.Errorf("provide a non-negative integer (off/default/0 = provider default), got %d", n)
 	}
 	return nil
 }
 
-// ValidateMinP checks that min_p is finite and in [0, 1] (0 = provider default).
+// ValidateMinP checks that min_p is finite and in [0, 1] (off/default/0 = provider default).
 func ValidateMinP(v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return errors.New("must be a finite number between 0 and 1")
 	}
 	if v < 0 || v > 1 {
-		return fmt.Errorf("provide a float between 0 and 1 (0 = provider default), got %g", v)
+		return fmt.Errorf("provide a float between 0 and 1 (off/default/0 = provider default), got %g", v)
 	}
 	return nil
 }
 
-// ValidatePresencePenalty checks that presence_penalty is finite and in [-2, 2] (0 = provider default).
+// ValidatePresencePenalty checks that presence_penalty is finite and in [-2, 2] (off/default/0 = provider default).
 func ValidatePresencePenalty(v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return errors.New("must be a finite number between -2 and 2")
 	}
 	if v < -2 || v > 2 {
-		return fmt.Errorf("provide a float between -2 and 2 (0 = provider default), got %g", v)
+		return fmt.Errorf("provide a float between -2 and 2 (off/default/0 = provider default), got %g", v)
 	}
 	return nil
 }
@@ -287,18 +287,18 @@ func ValidateChunkMax(n int) error {
 	return nil
 }
 
-// ValidateMaxContext checks that maxcontext is non-negative (0 = unlimited).
+// ValidateMaxContext checks that maxcontext is strictly positive.
 func ValidateMaxContext(n int) error {
-	if n < 0 {
-		return fmt.Errorf("provide an integer of at least 0, got %d", n)
+	if n <= 0 {
+		return fmt.Errorf("provide a positive integer, got %d", n)
 	}
 	return nil
 }
 
-// ValidateSessionDuration checks that sessionduration is non-negative (0 = no expiry).
+// ValidateSessionDuration checks that sessionduration is non-negative (off/0 = no expiry).
 func ValidateSessionDuration(d time.Duration) error {
 	if d < 0 {
-		return errors.New("provide a non-negative duration, such as 10m or 0")
+		return errors.New("provide a non-negative duration, such as 10m or off")
 	}
 	return nil
 }

@@ -169,12 +169,12 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--prompt` | `"you are a helpful chatbot. do not use caps. do not use emoji."` | `SOULSHACK_PROMPT` | Initial system prompt |
 | `--greeting` | `"hello."` | `SOULSHACK_GREETING` | Prompt used when the bot joins the channel (empty disables greeting) |
 | `--model` | `ollama/llama3.2` | `SOULSHACK_MODEL` | LLM model (`provider/name`) |
-| `--maxtokens` | `16384` | `SOULSHACK_MAXTOKENS` | Max tokens per response |
+| `--maxtokens` | `default` | `SOULSHACK_MAXTOKENS` | Max tokens per response (`off`/`default`/`0` = provider default) |
 | `--temperature` | `0.7` | `SOULSHACK_TEMPERATURE` | Sampling temperature (0–2) |
-| `--topp` | `0` | `SOULSHACK_TOPP` | Nucleus sampling `top_p`, 0–1 (`0` = provider default; compat alias: `--top_p` / `SOULSHACK_TOP_P`) |
-| `--topk` | `0` | `SOULSHACK_TOPK` | Sample from the `k` likeliest tokens (`0` = provider default) |
-| `--minp` | `0` | `SOULSHACK_MINP` | Min-p sampling floor, 0–1 (`0` = provider default) |
-| `--presencepenalty` | `0` | `SOULSHACK_PRESENCEPENALTY` | Presence penalty, -2 to 2 (`0` = provider default) |
+| `--topp` | `default` | `SOULSHACK_TOPP` | Nucleus sampling `top_p`, 0–1 (`off`/`default`/`0` = provider default; compat alias: `--top_p` / `SOULSHACK_TOP_P`) |
+| `--topk` | `default` | `SOULSHACK_TOPK` | Sample from the `k` likeliest tokens (`off`/`default`/`0` = provider default) |
+| `--minp` | `default` | `SOULSHACK_MINP` | Min-p sampling floor, 0–1 (`off`/`default`/`0` = provider default) |
+| `--presencepenalty` | `default` | `SOULSHACK_PRESENCEPENALTY` | Presence penalty, -2 to 2 (`off`/`default`/`0` = provider default) |
 | `--effort` | `off` | `SOULSHACK_EFFORT` | Reasoning effort: `off`, `dynamic`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a token budget (compat alias: `--thinkingeffort` / `SOULSHACK_THINKINGEFFORT`) |
 | `--stream` | `true` | `SOULSHACK_STREAM` | Enable streaming responses |
 | `-t, --apitimeout` | `5m` | `SOULSHACK_APITIMEOUT` | Timeout for each completion request |
@@ -192,8 +192,8 @@ Configuration precedence is strictly: **CLI flags > `SOULSHACK_*` environment va
 | `--showthinkingaction` | `true` | `SOULSHACK_SHOWTHINKINGACTION` | Send IRC action when reasoning takes over 30s |
 | `--showtoolactions` | `true` | `SOULSHACK_SHOWTOOLACTIONS` | Send `[calling toolname]` IRC actions while running tools |
 | `--tooldir` | none | `SOULSHACK_TOOLDIR` | Directories `/tools add` may load new tool scripts or MCP configs from (YAML: `tooldir`) |
-| `--maxcontext` | `0` | `SOULSHACK_MAXCONTEXT` | Per-request token budget; history is compacted to fit (`0` = unlimited) |
-| `-S, --sessionduration` | `10m` (`0` with `--sessiondb`) | `SOULSHACK_SESSIONDURATION` | Idle time before a conversation is forgotten (`0` = never) |
+| `--maxcontext` | `100000` | `SOULSHACK_MAXCONTEXT` | Per-request token budget; history is compacted to fit (auto-clamped to smaller model windows; must be positive) |
+| `-S, --sessionduration` | `off` | `SOULSHACK_SESSIONDURATION` | Idle time before a conversation is forgotten (`off`/`0` = never) |
 | `--sessiondb` | | `SOULSHACK_SESSIONDB` | SQLite file for persistent conversations (empty = in-memory) |
 | `-m, --chunkmax` | `350` | `SOULSHACK_CHUNKMAX` | Max characters per IRC message chunk (`0` = default, or >= 4) |
 | `--subagents` | `false` | `SOULSHACK_SUBAGENTS` | Offer background child agents via `spawn_agent` |
@@ -246,12 +246,12 @@ bot:
 
 model:
   model: "openai/gpt-5.1"
-  maxtokens: 16384
+  maxtokens: default
   temperature: 0.7
-  topp: 0                # alias: top_p (0 = provider default, 0-1)
-  topk: 0                # alias: top_k (0 = provider default, >= 0)
-  minp: 0                # alias: min_p (0 = provider default, 0-1)
-  presencepenalty: 0     # alias: presence_penalty (0 = provider default, -2 to 2)
+  topp: default          # alias: top_p (off/default/0 = provider default, 0-1)
+  topk: default          # alias: top_k (off/default/0 = provider default, >= 0)
+  minp: default          # alias: min_p (off/default/0 = provider default, 0-1)
+  presencepenalty: default # alias: presence_penalty (off/default/0 = provider default, -2 to 2)
   effort: "off"          # alias: thinkingeffort, thinking_effort
   stream: true
 
@@ -280,7 +280,7 @@ tls: true
 admins:
   - "admin!~admin@trusted.host"
 model: "anthropic/claude-sonnet-4-5-20250929"
-maxtokens: 16384
+maxtokens: default
 maxcontext: 100000
 sessionduration: "30m"
 sandbox: true
@@ -294,7 +294,7 @@ Run with: `./soulshack --config config.yml`
 ### Conversations
 
 -   One conversation per channel, or per sender in private messages (case-folded per server `CASEMAPPING`); forgotten after `--sessionduration` idle. A PM conversation is keyed by `acct:<account>` when the server sends a services account via `account-tag` (so history stays with the user across nick changes and cannot be inherited by someone else taking their nick), or `host:<nick>!<ident>@<host>` when not logged in to services (so a nick takeover does not inherit history, and a logged-out user whose host changes starts a fresh PM conversation).
--   In memory (`10m` default expiry), or persisted in `--sessiondb` to survive restarts (`0` / no expiry unless `--sessionduration` is explicitly set). Rejoining a persisted conversation skips the join greeting.
+-   In memory, or persisted in `--sessiondb` to survive restarts (both default to `--sessionduration off`, i.e. no idle expiry unless set). Rejoining a persisted conversation skips the join greeting.
 -   Stored transcripts are not trimmed: a conversation grows until it is idle past `--sessionduration` or cleared with `/clear`. With `--sessiondb` and no expiry, set a `--sessionduration` if database size matters.
 -   A changed `sessionduration` (at restart or via `/set`) applies to every stored conversation at once.
 -   Request-time compaction is controlled independently by `--maxcontext`: over 90% of `--maxcontext`, polly clears read tool results, then summarizes older exchanges. The model can reread retained transcript history with `read_transcript`.
@@ -316,7 +316,7 @@ Run with: `./soulshack --config config.yml`
 | `/admins` / `/admins list` | Yes | List configured admin hostmasks |
 | `/admins add <hostmask>` | Yes | Add an admin hostmask (case-insensitive) |
 | `/admins remove <hostmask>` | Yes | Remove an admin hostmask (refuses removing the last remaining admin) |
-| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `effort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; sampling params accept `default` or `0` to clear; `thinkingeffort` is accepted as an alias for `effort` and `top_p` for `topp`) |
+| `/set <key> <value>` | Yes | Set a runtime config parameter (e.g. `model`, `prompt`, `stream`, `temperature`, `topp`, `topk`, `minp`, `presencepenalty`, `maxtokens`, `effort`, `addressed`, `maxcontext`, `sessionduration`, `chunkmax`, `apitimeout`, `showthinkingaction`, `showtoolactions`, API keys/URLs, and subagent settings; `maxtokens` and sampling params accept `off`, `default`, or `0` to clear; `sessionduration` accepts `off`; `thinkingeffort` is accepted as an alias for `effort` and `top_p` for `topp`) |
 | `/get <key>` | No | Get a config parameter (API keys are masked) |
 | `/stats` | No | Show conversation statistics (read-only snapshot) |
 | `/clear` | Yes | Clear the current conversation and cancel any active agents for it |

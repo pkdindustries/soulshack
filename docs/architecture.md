@@ -143,7 +143,7 @@ Commands (`internal/commands/command.go`) share a base `Command` interface (`Nam
 ### Conversations & Memory (`internal/memory`)
 
 -   One `pollytool` session per conversation key (channel, or PM `acct:<account>` when the server sends `account-tag` / `host:<nick>!<ident>@<host>` when unauthenticated, case-folded per server `CASEMAPPING`), leased to one turn at a time.
--   Stored in `--sessiondb` (SQLite, default TTL `0`) or in memory (default TTL `10m`).
+-   Stored in `--sessiondb` (SQLite) or in memory (both default to TTL `off` / `0`).
 -   **Queues & caches** (stored transcripts are not trimmed; request size is bounded by `maxcontext` compaction, storage by idle expiry and `/clear`):
     -   Per-key waiter queues are bounded (default `16`), returning `memory.ErrConversationBusy` under burst load.
     -   Idle metadata (`ContextUsage` and known keys) is stored in a bounded LRU cache (default `1024` entries); active turn slots exist in memory only while leased or waited on.

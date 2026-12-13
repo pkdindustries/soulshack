@@ -6,7 +6,6 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"pkdindustries/soulshack/internal/config"
@@ -33,12 +32,12 @@ var configFields = map[string]configField{
 	"prompt":             adminReadSetting(stringSetting(func(c *settings) *string { return &c.Bot.Prompt })),
 	"model":              stringSetting(func(c *settings) *string { return &c.Model.Model }),
 	"stream":             boolSetting(func(c *settings) *bool { return &c.Model.Stream }),
-	"maxtokens":          intSetting(func(c *settings) *int { return &c.Model.MaxTokens }, 0), // 0 = provider default, as at startup
+	"maxtokens":          optionalIntSetting(func(c *settings) *int { return &c.Model.MaxTokens }, config.ValidateMaxTokens),
 	"temperature":        floatSetting(func(c *settings) *float32 { return &c.Model.Temperature }, config.ValidateTemperature),
-	"topp":               samplingFloatSetting(func(c *settings) *float64 { return &c.Model.TopP }, config.ValidateTopP),
-	"topk":               samplingIntSetting(func(c *settings) *int { return &c.Model.TopK }, config.ValidateTopK),
-	"minp":               samplingFloatSetting(func(c *settings) *float64 { return &c.Model.MinP }, config.ValidateMinP),
-	"presencepenalty":    samplingFloatSetting(func(c *settings) *float64 { return &c.Model.PresencePenalty }, config.ValidatePresencePenalty),
+	"topp":               optionalFloatSetting(func(c *settings) *float64 { return &c.Model.TopP }, config.ValidateTopP),
+	"topk":               optionalIntSetting(func(c *settings) *int { return &c.Model.TopK }, config.ValidateTopK),
+	"minp":               optionalFloatSetting(func(c *settings) *float64 { return &c.Model.MinP }, config.ValidateMinP),
+	"presencepenalty":    optionalFloatSetting(func(c *settings) *float64 { return &c.Model.PresencePenalty }, config.ValidatePresencePenalty),
 	"openaiurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OpenAIURL })),
 	"ollamaurl":          adminReadSetting(stringSetting(func(c *settings) *string { return &c.API.OllamaURL })),
 	"ollamakey":          secretSetting(func(c *settings) *string { return &c.API.OllamaKey }),
@@ -63,7 +62,7 @@ var configFields = map[string]configField{
 	// Also held by the conversations.
 	"maxcontext": withApply(checkedIntSetting(func(c *settings) *int { return &c.Session.MaxContext }, config.ValidateMaxContext),
 		func(c *config.Configuration, sys core.System) { sys.GetMemory().SetBudget(c.Session.MaxContext) }),
-	"sessionduration": withApply(checkedDurationSetting(func(c *settings) *time.Duration { return &c.Session.TTL }, config.ValidateSessionDuration),
+	"sessionduration": withApply(optionalDurationSetting(func(c *settings) *time.Duration { return &c.Session.TTL }, config.ValidateSessionDuration),
 		func(c *config.Configuration, sys core.System) { sys.GetMemory().SetTTL(c.Session.TTL) }),
 }
 
@@ -71,7 +70,7 @@ var (
 	errInteger  = errors.New("provide a valid integer")
 	errBoolean  = errors.New("provide 'true' or 'false'")
 	errFloat    = errors.New("provide a valid float")
-	errDuration = errors.New("provide a valid duration, such as 10m or 1h")
+	errDuration = errors.New("provide a valid duration, such as 10m, 1h, or off")
 )
 
 func valueSetting[T any](get func(*settings) *T, parse func(string) (T, error), show func(T) string) configField {
@@ -154,12 +153,9 @@ func floatSetting(get func(*settings) *float32, check func(float64) error) confi
 	}, func(f float32) string { return strconv.FormatFloat(float64(f), 'f', 6, 32) })
 }
 
-func samplingFloatSetting(get func(*settings) *float64, check func(float64) error) configField {
+func optionalFloatSetting(get func(*settings) *float64, check func(float64) error) configField {
 	return valueSetting(get, func(v string) (float64, error) {
-		if strings.EqualFold(v, "default") {
-			return 0, nil
-		}
-		parsed, err := strconv.ParseFloat(v, 64)
+		parsed, err := config.ParseOptionalFloat(v)
 		if err != nil {
 			return 0, errFloat
 		}
@@ -170,9 +166,6 @@ func samplingFloatSetting(get func(*settings) *float64, check func(float64) erro
 		} else if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 			return 0, errFloat
 		}
-		if parsed == 0 {
-			parsed = 0 // normalize -0.0
-		}
 		return parsed, nil
 	}, func(f float64) string {
 		if f == 0 {
@@ -182,12 +175,9 @@ func samplingFloatSetting(get func(*settings) *float64, check func(float64) erro
 	})
 }
 
-func samplingIntSetting(get func(*settings) *int, check func(int) error) configField {
+func optionalIntSetting(get func(*settings) *int, check func(int) error) configField {
 	return valueSetting(get, func(v string) (int, error) {
-		if strings.EqualFold(v, "default") {
-			return 0, nil
-		}
-		parsed, err := strconv.Atoi(v)
+		parsed, err := config.ParseOptionalInt(v)
 		if err != nil {
 			return 0, errInteger
 		}
@@ -202,6 +192,26 @@ func samplingIntSetting(get func(*settings) *int, check func(int) error) configF
 			return "default"
 		}
 		return strconv.Itoa(n)
+	})
+}
+
+func optionalDurationSetting(get func(*settings) *time.Duration, check func(time.Duration) error) configField {
+	return valueSetting(get, func(v string) (time.Duration, error) {
+		parsed, err := config.ParseOptionalDuration(v)
+		if err != nil {
+			return 0, errDuration
+		}
+		if check != nil {
+			if err := check(parsed); err != nil {
+				return 0, err
+			}
+		}
+		return parsed, nil
+	}, func(d time.Duration) string {
+		if d == 0 {
+			return "off"
+		}
+		return d.String()
 	})
 }
 

@@ -155,14 +155,14 @@ func GetFlags() []cli.Flag {
 		&cli.StringFlag{Name: "deepseekkey", Usage: "DeepSeek API key", Sources: envSrc("SOULSHACK_DEEPSEEKKEY")},
 		&cli.StringFlag{Name: "openrouterkey", Usage: "OpenRouter API key", Sources: envSrc("SOULSHACK_OPENROUTERKEY")},
 		&cli.StringFlag{Name: "huggingfacekey", Usage: "Hugging Face API key", Sources: envSrc("SOULSHACK_HUGGINGFACEKEY")},
-		&cli.IntFlag{Name: "maxtokens", Value: 16384, Usage: "maximum number of tokens to generate", Sources: envSrc("SOULSHACK_MAXTOKENS")},
+		&optionalIntFlag{Name: "maxtokens", Value: 0, DefaultText: "default", Usage: "maximum number of tokens to generate (off/default/0 = provider default)", Sources: envSrc("SOULSHACK_MAXTOKENS")},
 		&cli.StringFlag{Name: "model", Value: "ollama/llama3.2", Usage: "model to be used for responses", Sources: envSrc("SOULSHACK_MODEL")},
 		&cli.DurationFlag{Name: "apitimeout", Aliases: []string{"t"}, Value: time.Minute * 5, Usage: "timeout for each completion request", Sources: envSrc("SOULSHACK_APITIMEOUT")},
 		&cli.FloatFlag{Name: "temperature", Value: 0.7, Usage: "temperature for the completion", Sources: envSrc("SOULSHACK_TEMPERATURE")},
-		&cli.FloatFlag{Name: "topp", Aliases: []string{"top_p"}, Value: 0, Usage: "nucleus sampling top_p, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_TOPP", "SOULSHACK_TOP_P")},
-		&cli.IntFlag{Name: "topk", Value: 0, Usage: "sample from the k likeliest tokens (0 = provider default)", Sources: envSrc("SOULSHACK_TOPK")},
-		&cli.FloatFlag{Name: "minp", Value: 0, Usage: "min-p sampling floor, 0-1 (0 = provider default)", Sources: envSrc("SOULSHACK_MINP")},
-		&cli.FloatFlag{Name: "presencepenalty", Value: 0, Usage: "presence penalty, -2 to 2 (0 = provider default)", Sources: envSrc("SOULSHACK_PRESENCEPENALTY")},
+		&optionalFloatFlag{Name: "topp", Aliases: []string{"top_p"}, Value: 0, DefaultText: "default", Usage: "nucleus sampling top_p, 0-1 (off/default/0 = provider default)", Sources: envSrc("SOULSHACK_TOPP", "SOULSHACK_TOP_P")},
+		&optionalIntFlag{Name: "topk", Value: 0, DefaultText: "default", Usage: "sample from the k likeliest tokens (off/default/0 = provider default)", Sources: envSrc("SOULSHACK_TOPK")},
+		&optionalFloatFlag{Name: "minp", Value: 0, DefaultText: "default", Usage: "min-p sampling floor, 0-1 (off/default/0 = provider default)", Sources: envSrc("SOULSHACK_MINP")},
+		&optionalFloatFlag{Name: "presencepenalty", Value: 0, DefaultText: "default", Usage: "presence penalty, -2 to 2 (off/default/0 = provider default)", Sources: envSrc("SOULSHACK_PRESENCEPENALTY")},
 		&cli.StringFlag{Name: "effort", Aliases: []string{"thinkingeffort"}, Value: "off", Usage: "reasoning effort: off, dynamic, minimal, low, medium, high, xhigh, max, or a token budget", Sources: envSrc("SOULSHACK_EFFORT", "SOULSHACK_THINKINGEFFORT")},
 		&cli.BoolFlag{Name: "stream", Value: true, Usage: "enable streaming responses", Sources: envSrc("SOULSHACK_STREAM")},
 		&cli.StringSliceFlag{Name: "tool", Usage: "tools to load (shell scripts, MCP server JSON files, or native tools like irc__op)", Sources: envSrc("SOULSHACK_TOOL")},
@@ -180,8 +180,8 @@ func GetFlags() []cli.Flag {
 
 		// Timeouts and Behavior
 		&cli.BoolFlag{Name: "addressed", Aliases: []string{"a"}, Value: true, Usage: "require bot be addressed by nick for response", Sources: envSrc("SOULSHACK_ADDRESSED")},
-		&cli.DurationFlag{Name: "sessionduration", Aliases: []string{"S"}, Value: time.Minute * 10, Usage: "a conversation is forgotten after this duration of inactivity (default: 10m in memory, 0 with --sessiondb; 0 = no expiry)", Sources: envSrc("SOULSHACK_SESSIONDURATION")},
-		&cli.IntFlag{Name: "maxcontext", Value: 0, Usage: "context budget a conversation's requests are compacted to stay within; older exchanges are summarized, not forgotten; refused below the least a turn always fits in (0 = unlimited)", Sources: envSrc("SOULSHACK_MAXCONTEXT")},
+		&optionalDurationFlag{Name: "sessionduration", Aliases: []string{"S"}, Value: 0, DefaultText: "off", Usage: "a conversation is forgotten after this duration of inactivity (e.g. 10m, 1h, off)", Sources: envSrc("SOULSHACK_SESSIONDURATION")},
+		&cli.IntFlag{Name: "maxcontext", Value: 100000, Usage: "context budget a conversation's requests are compacted to stay within; older exchanges are summarized, not forgotten; auto-clamped to smaller model windows", Sources: envSrc("SOULSHACK_MAXCONTEXT")},
 		&cli.StringFlag{Name: "sessiondb", Usage: "SQLite database that keeps conversations across restarts (empty: in memory)", Sources: envSrc("SOULSHACK_SESSIONDB")},
 		&cli.IntFlag{Name: "chunkmax", Aliases: []string{"m"}, Value: 350, Usage: "maximum number of characters to send as a single message", Sources: envSrc("SOULSHACK_CHUNKMAX")},
 
@@ -203,11 +203,7 @@ func NewConfiguration(c *cli.Command) (*Configuration, error) {
 	}
 
 	sessionDB := resolveString(c, "sessiondb", y.sessionDB)
-	sessionDurationSet := c.IsSet("sessionduration") || y.sessionDuration != nil
 	sessionTTL := resolveDuration(c, "sessionduration", y.sessionDuration)
-	if sessionDB != "" && !sessionDurationSet {
-		sessionTTL = 0
-	}
 
 	cfg := &Configuration{
 		Server: &ServerConfig{

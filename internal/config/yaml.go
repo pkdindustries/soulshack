@@ -351,17 +351,17 @@ func (y *yamlValues) applyModelKey(key string, v *yaml.Node) error {
 	case "model":
 		return y.setString("model", &y.model, v)
 	case "maxtokens":
-		return y.setInt("maxtokens", &y.maxTokens, v)
+		return y.setOptionalInt("maxtokens", &y.maxTokens, v)
 	case "temperature":
 		return y.setFloat("temperature", &y.temperature, v)
 	case "topp", "top_p":
-		return y.setFloat("topp", &y.topP, v)
+		return y.setOptionalFloat("topp", &y.topP, v)
 	case "topk", "top_k":
-		return y.setInt("topk", &y.topK, v)
+		return y.setOptionalInt("topk", &y.topK, v)
 	case "minp", "min_p":
-		return y.setFloat("minp", &y.minP, v)
+		return y.setOptionalFloat("minp", &y.minP, v)
 	case "presencepenalty", "presence_penalty":
-		return y.setFloat("presencepenalty", &y.presencePenalty, v)
+		return y.setOptionalFloat("presencepenalty", &y.presencePenalty, v)
 	case "effort", "thinkingeffort", "thinking_effort":
 		return y.setString("effort", &y.thinkingEffort, v)
 	case "stream":
@@ -378,7 +378,7 @@ func (y *yamlValues) applySessionKey(key string, v *yaml.Node) error {
 	case "maxcontext":
 		return y.setInt("maxcontext", &y.maxContext, v)
 	case "sessionduration", "ttl":
-		return y.setDuration("sessionduration", &y.sessionDuration, v)
+		return y.setOptionalDuration("sessionduration", &y.sessionDuration, v)
 	case "sessiondb", "path":
 		return y.setString("sessiondb", &y.sessionDB, v)
 	default:
@@ -475,17 +475,17 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 	case "model":
 		return y.setString("model", &y.model, v)
 	case "maxtokens":
-		return y.setInt("maxtokens", &y.maxTokens, v)
+		return y.setOptionalInt("maxtokens", &y.maxTokens, v)
 	case "temperature":
 		return y.setFloat("temperature", &y.temperature, v)
 	case "topp", "top_p":
-		return y.setFloat("topp", &y.topP, v)
+		return y.setOptionalFloat("topp", &y.topP, v)
 	case "topk", "top_k":
-		return y.setInt("topk", &y.topK, v)
+		return y.setOptionalInt("topk", &y.topK, v)
 	case "minp", "min_p":
-		return y.setFloat("minp", &y.minP, v)
+		return y.setOptionalFloat("minp", &y.minP, v)
 	case "presencepenalty", "presence_penalty":
-		return y.setFloat("presencepenalty", &y.presencePenalty, v)
+		return y.setOptionalFloat("presencepenalty", &y.presencePenalty, v)
 	case "effort", "thinkingeffort", "thinking_effort":
 		return y.setString("effort", &y.thinkingEffort, v)
 	case "stream":
@@ -497,7 +497,7 @@ func (y *yamlValues) applyFlatKey(key string, v *yaml.Node) error {
 	case "maxcontext":
 		return y.setInt("maxcontext", &y.maxContext, v)
 	case "sessionduration":
-		return y.setDuration("sessionduration", &y.sessionDuration, v)
+		return y.setOptionalDuration("sessionduration", &y.sessionDuration, v)
 	case "sessiondb":
 		return y.setString("sessiondb", &y.sessionDB, v)
 
@@ -582,6 +582,21 @@ func (y *yamlValues) setInt(canonical string, dst **int, v *yaml.Node) error {
 	return nil
 }
 
+func (y *yamlValues) setOptionalInt(canonical string, dst **int, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
+	if err := y.markSeen(canonical, v.Line); err != nil {
+		return err
+	}
+	n, _, err := decodeOptionalZeroInt(canonical, v)
+	if err != nil {
+		return err
+	}
+	*dst = &n
+	return nil
+}
+
 func (y *yamlValues) setFloat(canonical string, dst **float64, v *yaml.Node) error {
 	if isYAMLNull(v) {
 		return nil
@@ -595,6 +610,21 @@ func (y *yamlValues) setFloat(canonical string, dst **float64, v *yaml.Node) err
 	var f float64
 	if err := v.Decode(&f); err != nil {
 		return fmt.Errorf("line %d: invalid number for %q: %w", v.Line, canonical, err)
+	}
+	*dst = &f
+	return nil
+}
+
+func (y *yamlValues) setOptionalFloat(canonical string, dst **float64, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
+	if err := y.markSeen(canonical, v.Line); err != nil {
+		return err
+	}
+	f, _, err := decodeOptionalZeroFloat(canonical, v)
+	if err != nil {
+		return err
 	}
 	*dst = &f
 	return nil
@@ -619,6 +649,32 @@ func (y *yamlValues) setDuration(canonical string, dst **time.Duration, v *yaml.
 		return fmt.Errorf("line %d: %q must be a duration string (e.g. 10m, 5s, 0s)", v.Line, canonical)
 	}
 	d, err := time.ParseDuration(v.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: invalid duration for %q: %w", v.Line, canonical, err)
+	}
+	*dst = &d
+	return nil
+}
+
+func (y *yamlValues) setOptionalDuration(canonical string, dst **time.Duration, v *yaml.Node) error {
+	if isYAMLNull(v) {
+		return nil
+	}
+	if err := y.markSeen(canonical, v.Line); err != nil {
+		return err
+	}
+	if v.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: %q must be a duration", v.Line, canonical)
+	}
+	if v.Tag == "!!int" && v.Value == "0" {
+		d := time.Duration(0)
+		*dst = &d
+		return nil
+	}
+	if v.Tag != "!!str" {
+		return fmt.Errorf("line %d: %q must be a duration string (e.g. 10m, 5s, off)", v.Line, canonical)
+	}
+	d, err := ParseOptionalDuration(v.Value)
 	if err != nil {
 		return fmt.Errorf("line %d: invalid duration for %q: %w", v.Line, canonical, err)
 	}
@@ -766,7 +822,7 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				agent.ThinkingEffort = s
 			}
 		case "max_tokens", "maxtokens":
-			if n, ok, err := decodeOptionalInt("max_tokens", vNode); err != nil {
+			if n, ok, err := decodeOptionalZeroInt("max_tokens", vNode); err != nil {
 				return AgentConfig{}, err
 			} else if ok {
 				if err := mark("max_tokens", kNode.Line); err != nil {
@@ -785,7 +841,7 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				agent.Temperature = &v
 			}
 		case "top_p", "topp":
-			if f, ok, err := decodeOptionalFloat("top_p", vNode); err != nil {
+			if f, ok, err := decodeOptionalZeroFloat("top_p", vNode); err != nil {
 				return AgentConfig{}, err
 			} else if ok {
 				if err := mark("top_p", kNode.Line); err != nil {
@@ -795,7 +851,7 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				agent.TopP = &v
 			}
 		case "top_k", "topk":
-			if n, ok, err := decodeOptionalInt("top_k", vNode); err != nil {
+			if n, ok, err := decodeOptionalZeroInt("top_k", vNode); err != nil {
 				return AgentConfig{}, err
 			} else if ok {
 				if err := mark("top_k", kNode.Line); err != nil {
@@ -805,7 +861,7 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				agent.TopK = &v
 			}
 		case "min_p", "minp":
-			if f, ok, err := decodeOptionalFloat("min_p", vNode); err != nil {
+			if f, ok, err := decodeOptionalZeroFloat("min_p", vNode); err != nil {
 				return AgentConfig{}, err
 			} else if ok {
 				if err := mark("min_p", kNode.Line); err != nil {
@@ -815,7 +871,7 @@ func parseAgentNode(name string, m *yaml.Node) (AgentConfig, error) {
 				agent.MinP = &v
 			}
 		case "presence_penalty", "presencepenalty":
-			if f, ok, err := decodeOptionalFloat("presence_penalty", vNode); err != nil {
+			if f, ok, err := decodeOptionalZeroFloat("presence_penalty", vNode); err != nil {
 				return AgentConfig{}, err
 			} else if ok {
 				if err := mark("presence_penalty", kNode.Line); err != nil {
@@ -1105,6 +1161,18 @@ func decodeOptionalInt(field string, v *yaml.Node) (int, bool, error) {
 	return n, true, nil
 }
 
+func decodeOptionalZeroInt(field string, v *yaml.Node) (int, bool, error) {
+	if isYAMLNull(v) {
+		return 0, false, nil
+	}
+	if v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+		if strings.EqualFold(v.Value, "off") || strings.EqualFold(v.Value, "default") {
+			return 0, true, nil
+		}
+	}
+	return decodeOptionalInt(field, v)
+}
+
 func decodeOptionalFloat(field string, v *yaml.Node) (float64, bool, error) {
 	if isYAMLNull(v) {
 		return 0, false, nil
@@ -1117,6 +1185,18 @@ func decodeOptionalFloat(field string, v *yaml.Node) (float64, bool, error) {
 		return 0, false, fmt.Errorf("line %d: invalid number for %q: %w", v.Line, field, err)
 	}
 	return f, true, nil
+}
+
+func decodeOptionalZeroFloat(field string, v *yaml.Node) (float64, bool, error) {
+	if isYAMLNull(v) {
+		return 0, false, nil
+	}
+	if v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+		if strings.EqualFold(v.Value, "off") || strings.EqualFold(v.Value, "default") {
+			return 0, true, nil
+		}
+	}
+	return decodeOptionalFloat(field, v)
 }
 
 func decodeOptionalDuration(field string, v *yaml.Node) (time.Duration, bool, error) {

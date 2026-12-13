@@ -3,7 +3,7 @@ module pkdindustries/soulshack
 go 1.27.0
 
 require (
-	github.com/alexschlessinger/pollytool v0.0.0-20261206073617-f7e1f34cb940
+	github.com/alexschlessinger/pollytool v0.0.0-20261213001032-59d8e09697e7
 	github.com/lmittmann/tint v1.2.1
 	github.com/lrstanley/girc v1.1.1
 	github.com/mazznoer/colorgrad v0.11.1

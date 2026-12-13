@@ -46,12 +46,12 @@ model: anthropic/claude-sonnet-4-5-20250929
 # ollamakey: xxxxx                      # Bearer token for secured Ollama endpoints
 
 # Generation parameters
-maxtokens: 20000                # Maximum response length
+# maxtokens: default            # Maximum response length (off/default/0 = provider default; auto-sized per model)
 temperature: 1.0                # 0.0-2.0, higher = more creative
-# topp: 0                       # Nucleus sampling top_p, 0-1 (0 = provider default; alias: top_p)
-# topk: 0                       # Sample from k likeliest tokens (0 = provider default; alias: top_k)
-# minp: 0                       # Min-p sampling floor, 0-1 (0 = provider default; alias: min_p)
-# presencepenalty: 0            # Presence penalty, -2 to 2 (0 = provider default; alias: presence_penalty)
+# topp: default                 # Nucleus sampling top_p, 0-1 (off/default/0 = provider default; alias: top_p)
+# topk: default                 # Sample from k likeliest tokens (off/default/0 = provider default; alias: top_k)
+# minp: default                 # Min-p sampling floor, 0-1 (off/default/0 = provider default; alias: min_p)
+# presencepenalty: default      # Presence penalty, -2 to 2 (off/default/0 = provider default; alias: presence_penalty)
 # apitimeout: 5m                # API request timeout
 
 # Thinking/reasoning mode for models that support it (Claude, o1, DeepSeek, etc.)
@@ -82,8 +82,8 @@ greeting: wave hello
 # SESSION MANAGEMENT
 # ============================================================================
 
-sessionduration: 30m           # Clear context after idle time (default: 10m)
-maxcontext: 100000              # Max tokens per request (default: 0, unlimited)
+sessionduration: 30m           # Clear context after idle time (default: off; e.g. 30m, 1h, off)
+maxcontext: 100000              # Max tokens per request (default: 100000; auto-clamped to smaller model windows)
 # sessiondb: soulshack.db       # Persist conversations (default: in memory)
 # chunkmax: 350                  # Max chars per IRC message
 

@@ -97,6 +97,14 @@ func TestStats_StatelessDoesNotAllocateOrBlockBehindActiveTurn(t *testing.T) {
 			t.Fatalf("stateless /stats while busy reply = %q", reader.LastReply())
 		}
 	}, nil)
+
+	// 3. TTL == 0 reports idle expiry: off.
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) { c.Session.TTL = 0 })
+	sys.Memory.SetTTL(0)
+	cmd.Execute(fresh)
+	if !strings.Contains(fresh.LastReply(), "idle expiry: off") {
+		t.Fatalf("/stats with TTL 0 = %q, want idle expiry: off", fresh.LastReply())
+	}
 }
 
 func TestStats_ExpiredConversationDoesNotResurrectStaleUsage(t *testing.T) {

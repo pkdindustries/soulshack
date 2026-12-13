@@ -359,3 +359,110 @@ func TestUnreportedAgentErrorsEmitSingleLine(t *testing.T) {
 		}
 	})
 }
+
+type metadataStreamClient struct {
+	stream func(context.Context, *polly.CompletionRequest, polly.EventStreamProcessor) <-chan *messages.StreamEvent
+	info   *polly.ModelInfo
+}
+
+func (c metadataStreamClient) ChatCompletionStream(ctx context.Context, req *polly.CompletionRequest, processor polly.EventStreamProcessor) <-chan *messages.StreamEvent {
+	return c.stream(ctx, req, processor)
+}
+
+func (c metadataStreamClient) GetModelInfo(context.Context, polly.ModelTarget) (*polly.ModelInfo, error) {
+	return c.info, nil
+}
+
+func TestPollyLLMReportsClampedBudgetAndWarnsAgainstIt(t *testing.T) {
+	window := 16_000
+	sys := mocktest.NewMockSystem(t)
+	sys.Memory.SetBudget(100_000)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "openai/small-window"
+		c.Model.MaxTokens = 4000
+		// ~10,000 tokens of prompt, well below 100k but above 75% of the clamped 12k budget.
+		c.Bot.Prompt = strings.Repeat("a", 36_000)
+	})
+	sys.LLM = &PollyLLM{client: metadataStreamClient{
+		info: &polly.ModelInfo{
+			ID:                "small-window",
+			ModelCapabilities: polly.ModelCapabilities{ContextTokens: &window},
+		},
+		stream: func(ctx context.Context, req *polly.CompletionRequest, processor polly.EventStreamProcessor) <-chan *messages.StreamEvent {
+			input := make(chan messages.ChatMessage, 1)
+			input <- messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+			close(input)
+			return processor.ProcessMessagesToEvents(ctx, input)
+		},
+	}}
+
+	ctx := mocktest.NewMockContext().WithSystem(sys)
+	core.WithConversation(ctx, "clamped", func(turn *core.Turn) {
+		Drain(Complete(turn, "hello"), func(string) {})
+		usage, ok := turn.Conversation.Usage()
+		if !ok {
+			t.Fatal("expected usage to be recorded")
+		}
+		// 16000 - 4000 reserve = 12000 clamped budget.
+		if usage.Budget != 12_000 {
+			t.Fatalf("recorded Budget = %d, want clamped 12000", usage.Budget)
+		}
+	}, nil)
+	if len(ctx.Actions) != 1 || ctx.Actions[0] != "Model input reached 75% of its context budget" {
+		t.Fatalf("warnings = %v, want 75%% warning against clamped budget", ctx.Actions)
+	}
+}
+
+func TestPollyLLMReportsLearnedOverflowBudget(t *testing.T) {
+	client := metadataStreamClient{
+		stream: func(ctx context.Context, req *polly.CompletionRequest, processor polly.EventStreamProcessor) <-chan *messages.StreamEvent {
+			if isSummaryRequest(req) {
+				input := make(chan messages.ChatMessage, 1)
+				input <- messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "summary", StopReason: messages.StopReasonEndTurn}
+				close(input)
+				return processor.ProcessMessagesToEvents(ctx, input)
+			}
+			if req.MaxContextTokens > 8400 {
+				ch := make(chan *messages.StreamEvent, 1)
+				ch <- &messages.StreamEvent{
+					Type:  messages.EventTypeError,
+					Error: errors.New("This model's maximum context length is 8400 tokens. However, your messages resulted in 10080 tokens."),
+				}
+				close(ch)
+				return ch
+			}
+			input := make(chan messages.ChatMessage, 1)
+			input <- messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "answer", StopReason: messages.StopReasonEndTurn}
+			close(input)
+			return processor.ProcessMessagesToEvents(ctx, input)
+		},
+	}
+
+	sys := mocktest.NewMockSystem(t)
+	sys.Memory.SetBudget(100_000)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "custom/unknown-window"
+		c.Model.MaxTokens = 2000
+	})
+	sys.LLM = &PollyLLM{client: client}
+
+	ctx := mocktest.NewMockContext().WithSystem(sys)
+	core.WithConversation(ctx, "seed", func(turn *core.Turn) {
+		_ = turn.Conversation.Append([]messages.ChatMessage{
+			{Role: messages.MessageRoleUser, Content: strings.Repeat("old ", 800)},
+			{Role: messages.MessageRoleAssistant, Content: "old reply"},
+		})
+	}, nil)
+
+	core.WithConversation(ctx, "turn1", func(turn *core.Turn) {
+		var chunks []string
+		ok := Drain(Complete(turn, "hello"), func(s string) { chunks = append(chunks, s) })
+		if !ok {
+			t.Fatalf("turn 1 failed after overflow recovery, chunks=%v", chunks)
+		}
+		usage, hasUsage := turn.Conversation.Usage()
+		if !hasUsage || usage.Budget <= 0 || usage.Budget > 8400 {
+			t.Fatalf("turn 1 recorded Budget = %d (hasUsage=%v), want learned <= 8400", usage.Budget, hasUsage)
+		}
+	}, nil)
+}
