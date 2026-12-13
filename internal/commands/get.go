@@ -4,43 +4,52 @@ import (
 	"fmt"
 	"strings"
 
-	"pkdindustries/soulshack/internal/irc"
+	"pkdindustries/soulshack/internal/core"
 )
 
-// GetCommand handles the /get command for reading configuration
+// GetCommand handles the /get command for reading configuration.
 type GetCommand struct{}
 
 func (c *GetCommand) Name() string    { return "/get" }
 func (c *GetCommand) AdminOnly() bool { return false }
 
-func (c *GetCommand) Execute(ctx irc.ChatContextInterface) {
-	keys := getConfigKeys()
-	if len(ctx.GetArgs()) < 2 {
-		ctx.Reply(fmt.Sprintf("Usage: /get <key>. Available keys: %s", strings.Join(keys, ", ")))
+func (c *GetCommand) Execute(turn core.ChatContextInterface) {
+	sys := turn.GetSystem()
+	isAdmin := turn.IsAdmin()
+	keys := readableConfigKeysFor(sys, isAdmin)
+	if len(turn.GetArgs()) < 2 {
+		turn.Reply(fmt.Sprintf("Usage: /get <key>. Available keys: %s", strings.Join(keys, ", ")))
 		return
 	}
 
-	param := ctx.GetArgs()[1]
-	cfg := ctx.GetConfig()
+	param := turn.GetArgs()[1]
+	cfg := turn.GetConfig()
 
-	// Handle special cases first
+	// Handle special cases first.
 	switch param {
 	case "admins":
-		if len(cfg.Bot.Admins) == 0 {
-			ctx.Reply("empty admin list, all nicks are permitted to use admin commands")
+		if !isAdmin {
+			turn.Reply("You don't have permission to perform this action.")
 			return
 		}
-		ctx.Reply(fmt.Sprintf("%s: %s", param, strings.Join(cfg.Bot.Admins, ", ")))
+		if len(cfg.Bot.Admins) == 0 {
+			turn.Reply("No admins configured (admin commands disabled)")
+			return
+		}
+		turn.Reply(fmt.Sprintf("%s: %s", param, strings.Join(cfg.Bot.Admins, ", ")))
 		return
-
 	}
 
-	// Handle standard config fields
-	field, ok := configFields[param]
+	// Handle standard config fields.
+	field, ok := lookupConfigField(sys, param)
 	if !ok {
-		ctx.Reply(fmt.Sprintf("Unknown key %s. Available keys: %s", param, strings.Join(keys, ", ")))
+		turn.Reply(fmt.Sprintf("Unknown key %s. Available keys: %s", param, strings.Join(keys, ", ")))
+		return
+	}
+	if field.adminOnlyRead && !isAdmin {
+		turn.Reply("You don't have permission to perform this action.")
 		return
 	}
 
-	ctx.Reply(fmt.Sprintf("%s: %s", param, field.getter(cfg)))
+	turn.Reply(fmt.Sprintf("%s: %s", param, field.getter(cfg)))
 }

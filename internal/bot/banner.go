@@ -7,7 +7,8 @@ import (
 	"github.com/mazznoer/colorgrad"
 )
 
-const Version = "0.93"
+// Version is the release version string (overridable at build time via -ldflags -X).
+var Version = "0.93"
 
 // GetBanner returns a colorized ASCII art banner
 func GetBanner() string {

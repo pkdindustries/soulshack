@@ -1,17 +1,18 @@
 package commands
 
 import (
+	"slices"
 	"strings"
 
-	"pkdindustries/soulshack/internal/irc"
+	"pkdindustries/soulshack/internal/core"
 )
 
-// HelpCommand handles the /help command
+// HelpCommand handles the /help command.
 type HelpCommand struct {
 	registry *Registry
 }
 
-// NewHelpCommand creates a help command that can list registered commands
+// NewHelpCommand creates a help command that can list registered commands.
 func NewHelpCommand(registry *Registry) *HelpCommand {
 	return &HelpCommand{registry: registry}
 }
@@ -19,10 +20,10 @@ func NewHelpCommand(registry *Registry) *HelpCommand {
 func (c *HelpCommand) Name() string    { return "/help" }
 func (c *HelpCommand) AdminOnly() bool { return false }
 
-func (c *HelpCommand) Execute(ctx irc.ChatContextInterface) {
+func (c *HelpCommand) Execute(turn core.ChatContextInterface) {
 	cmds := c.registry.All()
 	var names []string
-	isAdmin := ctx.IsAdmin()
+	isAdmin := turn.IsAdmin()
 
 	for _, cmd := range cmds {
 		if cmd.AdminOnly() && !isAdmin {
@@ -33,5 +34,6 @@ func (c *HelpCommand) Execute(ctx irc.ChatContextInterface) {
 		}
 	}
 
-	ctx.Reply("Supported commands: " + strings.Join(names, ", "))
+	slices.Sort(names)
+	turn.Reply("Supported commands: " + strings.Join(names, ", "))
 }

@@ -1,8 +1,9 @@
 ---
 name: Nix
 # Builds every package in flake.nix (`nix flake check`). It goes red when the
-# flake no longer builds, which is most often vendorHash in nix/package.nix
-# no longer matching go.sum: the log then prints the hash to put there.
+# flake no longer builds, which is most often gomod2nix.toml falling out of
+# sync with go.mod/go.sum: run `gomod2nix` (available in `nix develop`) to
+# regenerate it.
 on:  # yamllint disable-line rule:truthy
   push:
     branches: [main]

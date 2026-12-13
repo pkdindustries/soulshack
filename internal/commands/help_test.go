@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"pkdindustries/soulshack/internal/irc"
-	mocktest "pkdindustries/soulshack/internal/testing"
+	"pkdindustries/soulshack/internal/core"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestHelpCommand_ListsAllForAdmin(t *testing.T) {
@@ -24,7 +24,7 @@ func TestHelpCommand_ListsAllForAdmin(t *testing.T) {
 		WithAdmin(true).
 		WithArgs("/help")
 
-	helpCmd.Execute(ctx)
+	helpCmd.Execute(ctx.Turn())
 
 	if ctx.ReplyCount() != 1 {
 		t.Fatalf("expected 1 reply, got %d", ctx.ReplyCount())
@@ -57,7 +57,7 @@ func TestHelpCommand_HidesAdminOnlyForNonAdmin(t *testing.T) {
 		WithAdmin(false).
 		WithArgs("/help")
 
-	helpCmd.Execute(ctx)
+	helpCmd.Execute(ctx.Turn())
 
 	if ctx.ReplyCount() != 1 {
 		t.Fatalf("expected 1 reply, got %d", ctx.ReplyCount())
@@ -75,12 +75,29 @@ func TestHelpCommand_HidesAdminOnlyForNonAdmin(t *testing.T) {
 	}
 }
 
+func TestHelpCommand_SortedDeterministically(t *testing.T) {
+	registry := NewRegistry()
+	for _, name := range []string{"/zebra", "/alpha", "/middle", "/beta"} {
+		registry.Register(&testCommand{name: name, adminOnly: false})
+	}
+	helpCmd := NewHelpCommand(registry)
+
+	const want = "Supported commands: /alpha, /beta, /middle, /zebra"
+	for range 10 {
+		ctx := mocktest.NewMockContext().WithAdmin(true).WithArgs("/help")
+		helpCmd.Execute(ctx)
+		if got := ctx.LastReply(); got != want {
+			t.Fatalf("help output = %q, want %q", got, want)
+		}
+	}
+}
+
 // testCommand is a simple command for testing
 type testCommand struct {
 	name      string
 	adminOnly bool
 }
 
-func (c *testCommand) Name() string                           { return c.name }
-func (c *testCommand) AdminOnly() bool                        { return c.adminOnly }
-func (c *testCommand) Execute(ctx irc.ChatContextInterface)   {}
+func (c *testCommand) Name() string                          { return c.name }
+func (c *testCommand) AdminOnly() bool                       { return c.adminOnly }
+func (c *testCommand) Execute(ctx core.ChatContextInterface) {}

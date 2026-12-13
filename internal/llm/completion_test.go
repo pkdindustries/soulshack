@@ -1,17 +1,23 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
-	mocktest "pkdindustries/soulshack/internal/testing"
-
+	polly "github.com/alexschlessinger/pollytool/llm"
 	"github.com/alexschlessinger/pollytool/messages"
+
+	"pkdindustries/soulshack/internal/config"
+	"pkdindustries/soulshack/internal/core"
+	mocktest "pkdindustries/soulshack/internal/testutil"
 )
 
 func TestComplete_ContextCancellation(t *testing.T) {
-	mockSys := mocktest.NewMockSystem()
+	mockSys := mocktest.NewMockSystem(t)
 
 	// MockLLM with delay to allow cancellation mid-stream
 	mockSys.LLM = &mocktest.MockLLM{
@@ -22,18 +28,14 @@ func TestComplete_ContextCancellation(t *testing.T) {
 	// Create cancellable context
 	ctx, cancel := context.WithCancel(context.Background())
 
-	session, _ := mockSys.SessionStore.Get("test")
 	mockCtx := mocktest.NewMockContext().
 		WithContext(ctx).
 		WithSystem(mockSys).
-		WithSession(session).
+		WithConversation(mockSys.Conversation(t, "test")).
 		WithArgs("hello")
 
 	// Start completion
-	outch, err := Complete(mockCtx, "test message")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	outch := Complete(mockCtx.Turn(), "test message").Chunks
 
 	// Read first response
 	firstResp := <-outch
@@ -58,7 +60,7 @@ func TestComplete_ContextCancellation(t *testing.T) {
 }
 
 func TestComplete_Timeout(t *testing.T) {
-	mockSys := mocktest.NewMockSystem()
+	mockSys := mocktest.NewMockSystem(t)
 
 	// MockLLM with long delay
 	mockSys.LLM = &mocktest.MockLLM{
@@ -70,18 +72,14 @@ func TestComplete_Timeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	session, _ := mockSys.SessionStore.Get("test")
 	mockCtx := mocktest.NewMockContext().
 		WithContext(ctx).
 		WithSystem(mockSys).
-		WithSession(session).
+		WithConversation(mockSys.Conversation(t, "test")).
 		WithArgs("hello")
 
 	// Start completion
-	outch, err := Complete(mockCtx, "test message")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	outch := Complete(mockCtx.Turn(), "test message").Chunks
 
 	// Collect all responses
 	var responses []string
@@ -95,250 +93,172 @@ func TestComplete_Timeout(t *testing.T) {
 	}
 }
 
+func TestComplete_SetsProjectionBudget(t *testing.T) {
+	mockSys := mocktest.NewMockSystem(t)
+	mockLLM := &mocktest.MockLLM{Responses: []string{"ok"}}
+	mockSys.LLM = mockLLM
+
+	mockCtx := mocktest.NewMockContext().
+		WithSystem(mockSys).
+		WithConversation(mockSys.Conversation(t, "test")).
+		WithArgs("hello")
+
+	for range Complete(mockCtx.Turn(), "test message").Chunks {
+	}
+
+	if mockLLM.LastRequest == nil {
+		t.Fatal("no completion request captured")
+	}
+	if mockLLM.LastRequest.MaxContextTokens != 100000 {
+		t.Fatalf("MaxContextTokens = %d, want 100000 (config maxcontext)",
+			mockLLM.LastRequest.MaxContextTokens)
+	}
+}
+
 func TestComplete_NoLeakedGoroutines(t *testing.T) {
-	mockSys := mocktest.NewMockSystem()
+	mockSys := mocktest.NewMockSystem(t)
 	mockSys.LLM = &mocktest.MockLLM{
 		Responses: []string{"Quick response"},
 	}
 
-	session, _ := mockSys.SessionStore.Get("test")
 	mockCtx := mocktest.NewMockContext().
 		WithSystem(mockSys).
-		WithSession(session).
+		WithConversation(mockSys.Conversation(t, "test")).
 		WithArgs("hello")
 
-	// Run completion
-	outch, err := Complete(mockCtx, "test message")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Drain the channel completely
-	for range outch {
+	for range Complete(mockCtx.Turn(), "test message").Chunks {
 	}
 
 	// If we reach here without hanging, goroutines cleaned up properly
 	// (This is a basic sanity check - more thorough testing would use runtime.NumGoroutine)
 }
 
-func TestCheckSessionCapacity_NoWarningBelowThreshold(t *testing.T) {
-	// Reset warning state
-	warnedSessions = make(map[string]int)
-
-	mockSys := mocktest.NewMockSystem()
-	session, _ := mockSys.SessionStore.Get("test")
-
-	// Add messages totaling ~50% capacity (50,000 tokens)
-	// Using estimation: 1 token ≈ 4 characters
-	largeBytes := make([]byte, 200000) // 200,000 chars ≈ 50,000 tokens
-	for i := range largeBytes {
-		largeBytes[i] = 'a'
-	}
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
+func TestComplete_PropagatesSampling(t *testing.T) {
+	mockSys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, mockSys, func(c *config.Configuration) {
+		c.Model.TopP = 0.92
+		c.Model.TopK = 40
+		c.Model.MinP = 0.05
+		c.Model.PresencePenalty = 1.25
 	})
+	mockLLM := &mocktest.MockLLM{Responses: []string{"ok"}}
+	mockSys.LLM = mockLLM
 
 	mockCtx := mocktest.NewMockContext().
 		WithSystem(mockSys).
-		WithSession(session)
+		WithConversation(mockSys.Conversation(t, "test")).
+		WithArgs("hello")
 
-	// Check capacity - should not trigger warnings
-	checkSessionCapacity(mockCtx)
+	for range Complete(mockCtx.Turn(), "test message").Chunks {
+	}
 
-	// Verify no warnings were sent
-	if len(mockCtx.Actions) > 0 {
-		t.Errorf("expected no warnings below 75%%, got: %v", mockCtx.Actions)
+	if mockLLM.LastRequest == nil {
+		t.Fatal("no completion request captured")
+	}
+	want := polly.Sampling{TopP: 0.92, TopK: 40, MinP: 0.05, PresencePenalty: 1.25}
+	if mockLLM.LastRequest.Sampling != want {
+		t.Fatalf("Sampling = %+v, want %+v", mockLLM.LastRequest.Sampling, want)
 	}
 }
 
-func TestCheckSessionCapacity_Warning75Percent(t *testing.T) {
-	// Reset warning state
-	warnedSessions = make(map[string]int)
-
-	mockSys := mocktest.NewMockSystem()
-	session, _ := mockSys.SessionStore.Get("test")
-
-	// Add messages totaling ~76% capacity (76,000 tokens)
-	largeBytes := make([]byte, 304000) // 304,000 chars ≈ 76,000 tokens
-	for i := range largeBytes {
-		largeBytes[i] = 'a'
-	}
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
+func TestPollyLLM_LogsSamplingAdaptation(t *testing.T) {
+	sys := mocktest.NewMockSystem(t)
+	mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+		c.Model.Model = "anthropic/claude-sonnet-4-5"
+		c.Model.MinP = 0.05
 	})
+	var seen *polly.CompletionRequest
+	sys.LLM = &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+		cp := *req
+		seen = &cp
+		return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+	})}
 
-	mockCtx := mocktest.NewMockContext().
-		WithSystem(mockSys).
-		WithSession(session)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx := mocktest.NewMockContext().
+		WithSystem(sys).
+		WithConversation(sys.Conversation(t, "test")).
+		WithLogger(logger)
 
-	// Check capacity - should trigger 75% warning
-	checkSessionCapacity(mockCtx)
-
-	// Verify 75% warning was sent
-	if len(mockCtx.Actions) != 1 {
-		t.Fatalf("expected 1 warning, got %d", len(mockCtx.Actions))
+	stream := Complete(ctx.Turn(), "hello")
+	for range stream.Chunks {
 	}
-	if mockCtx.Actions[0] != "Session at 75% capacity" {
-		t.Errorf("unexpected warning: %s", mockCtx.Actions[0])
+	if err := <-stream.Done; err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if seen == nil {
+		t.Fatal("model did not receive request")
+	}
+	if seen.Sampling.MinP != 0 {
+		t.Fatalf("expected polly Prepare to omit min_p for anthropic, got %+v", seen.Sampling)
+	}
+	if !strings.Contains(logs.String(), "request_adapted") || !strings.Contains(logs.String(), "min_p") {
+		t.Fatalf("expected request_adapted log for min_p, got:\n%s", logs.String())
 	}
 }
 
-func TestCheckSessionCapacity_Warning90Percent(t *testing.T) {
-	// Reset warning state
-	warnedSessions = make(map[string]int)
-
-	mockSys := mocktest.NewMockSystem()
-	session, _ := mockSys.SessionStore.Get("test")
-
-	// Add messages totaling ~91% capacity (91,000 tokens)
-	largeBytes := make([]byte, 364000) // 364,000 chars ≈ 91,000 tokens
-	for i := range largeBytes {
-		largeBytes[i] = 'a'
-	}
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
+func TestZeroMaxTokensPassesProviderDefaultThrough(t *testing.T) {
+	t.Run("NewCompletionRequest", func(t *testing.T) {
+		for _, tc := range []struct {
+			model     string
+			maxTokens int
+			want      int
+		}{
+			{"ollama/qwen3", 0, 0},
+			{"ollama/qwen3", 512, 512},
+			{"openai/gpt-4o", 0, 0},
+			{"anthropic/claude-sonnet-4-5", 0, 0},
+		} {
+			cfg := mocktest.DefaultTestConfig()
+			cfg.Model.Model = tc.model
+			cfg.Model.MaxTokens = tc.maxTokens
+			req := NewCompletionRequest(cfg, nil, 0, nil)
+			if req.MaxTokens != tc.want {
+				t.Errorf("NewCompletionRequest(%q, maxTokens=%d) = %d, want %d", tc.model, tc.maxTokens, req.MaxTokens, tc.want)
+			}
+		}
 	})
 
-	mockCtx := mocktest.NewMockContext().
-		WithSystem(mockSys).
-		WithSession(session)
-
-	// Check capacity - should trigger 90% warning
-	checkSessionCapacity(mockCtx)
-
-	// Verify 90% warning was sent
-	if len(mockCtx.Actions) != 1 {
-		t.Fatalf("expected 1 warning, got %d", len(mockCtx.Actions))
-	}
-	if mockCtx.Actions[0] != "Session at 90% capacity - conversation history will be trimmed soon" {
-		t.Errorf("unexpected warning: %s", mockCtx.Actions[0])
-	}
-}
-
-func TestCheckSessionCapacity_NoRepeatedWarnings(t *testing.T) {
-	// Reset warning state
-	warnedSessions = make(map[string]int)
-
-	mockSys := mocktest.NewMockSystem()
-	session, _ := mockSys.SessionStore.Get("test")
-
-	// Add messages totaling ~76% capacity
-	largeBytes := make([]byte, 304000) // 304,000 chars ≈ 76,000 tokens
-	for i := range largeBytes {
-		largeBytes[i] = 'a'
-	}
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
+	t.Run("RunSubagent preserves zero and explicit max_tokens", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			parentModel string
+			parentMax   int
+			childModel  string
+			childMax    int
+			want        int
+		}{
+			{"openai parent -> ollama child with 0", "openai/gpt-4o", 0, "ollama/qwen3", 0, 0},
+			{"ollama parent -> openai child with 0", "ollama/qwen3", 0, "openai/gpt-4o", 0, 0},
+			{"ollama parent -> ollama child explicit positive", "ollama/qwen3", 0, "ollama/qwen3", 256, 256},
+			{"ollama parent positive -> inherited", "ollama/qwen3", 1024, "", 0, 1024},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := mocktest.NewMockSystem(t)
+				mocktest.SetConfig(t, sys, func(c *config.Configuration) {
+					c.Model.Model = tc.parentModel
+					c.Model.MaxTokens = tc.parentMax
+				})
+				var gotMax int
+				model := &PollyLLM{client: completionFunc(func(_ context.Context, req *polly.CompletionRequest) messages.ChatMessage {
+					gotMax = req.MaxTokens
+					return messages.ChatMessage{Role: messages.MessageRoleAssistant, Content: "ok", StopReason: messages.StopReasonEndTurn}
+				})}
+				if _, err := model.RunSubagent(context.Background(), core.SubagentSpec{
+					Task:          "work",
+					Label:         "child",
+					Model:         tc.childModel,
+					MaxTokens:     tc.childMax,
+					RestrictTools: true,
+					Config:        sys.GetConfig(),
+				}); err != nil {
+					t.Fatalf("RunSubagent failed: %v", err)
+				}
+				if gotMax != tc.want {
+					t.Fatalf("req.MaxTokens = %d, want %d", gotMax, tc.want)
+				}
+			})
+		}
 	})
-
-	mockCtx := mocktest.NewMockContext().
-		WithSystem(mockSys).
-		WithSession(session)
-
-	// First check - should trigger warning
-	checkSessionCapacity(mockCtx)
-	if len(mockCtx.Actions) != 1 {
-		t.Fatalf("expected 1 warning on first check, got %d", len(mockCtx.Actions))
-	}
-
-	// Second check - should NOT trigger another warning
-	checkSessionCapacity(mockCtx)
-	if len(mockCtx.Actions) != 1 {
-		t.Errorf("expected no additional warnings, total warnings: %d", len(mockCtx.Actions))
-	}
-}
-
-func TestCheckSessionCapacity_WarningReset(t *testing.T) {
-	// Reset warning state
-	warnedSessions = make(map[string]int)
-
-	mockSys := mocktest.NewMockSystem()
-	session, _ := mockSys.SessionStore.Get("test")
-
-	// First, trigger 75% warning
-	largeBytes := make([]byte, 304000) // 76,000 tokens
-	for i := range largeBytes {
-		largeBytes[i] = 'a'
-	}
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
-	})
-
-	mockCtx := mocktest.NewMockContext().
-		WithSystem(mockSys).
-		WithSession(session)
-
-	checkSessionCapacity(mockCtx)
-	if len(mockCtx.Actions) != 1 {
-		t.Fatalf("expected initial warning, got %d", len(mockCtx.Actions))
-	}
-
-	// Clear session to drop below 75%
-	session.Clear()
-
-	// Add small message (below 75%)
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: "small message",
-	})
-
-	// Check again - warning state should be reset
-	checkSessionCapacity(mockCtx)
-
-	// Now add content to go above 75% again
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
-	})
-	checkSessionCapacity(mockCtx)
-
-	// Should have 2 warnings total (initial + after reset)
-	if len(mockCtx.Actions) != 2 {
-		t.Errorf("expected 2 total warnings after reset, got %d", len(mockCtx.Actions))
-	}
-}
-
-func TestCheckSessionCapacity_NoLimitSet(t *testing.T) {
-	// Reset warning state
-	warnedSessions = make(map[string]int)
-
-	mockSys := mocktest.NewMockSystem()
-
-	// Create custom config with no limit
-	cfg := mocktest.DefaultTestConfig()
-	cfg.Session.MaxContext = 0 // No limit
-
-	// Create session with metadata that has no limit
-	session, _ := mockSys.SessionStore.Get("test-no-limit")
-	metadata := session.GetMetadata()
-	metadata.MaxHistoryTokens = 0 // No limit
-	session.SetMetadata(metadata)
-
-	// Add large amount of content
-	largeBytes := make([]byte, 500000)
-	for i := range largeBytes {
-		largeBytes[i] = 'a'
-	}
-	session.AddMessage(messages.ChatMessage{
-		Role:    messages.MessageRoleUser,
-		Content: string(largeBytes),
-	})
-
-	mockCtx := mocktest.NewMockContext().
-		WithConfig(cfg).
-		WithSystem(mockSys).
-		WithSession(session)
-
-	// Check capacity - should not trigger warnings when no limit
-	checkSessionCapacity(mockCtx)
-
-	// Verify no warnings were sent
-	if len(mockCtx.Actions) > 0 {
-		t.Errorf("expected no warnings when no limit set, got: %v", mockCtx.Actions)
-	}
 }

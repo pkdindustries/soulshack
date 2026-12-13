@@ -1,8 +1,55 @@
 package irc
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
+
+func TestChunkerPreservesUnicode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		text     string
+		limit    int
+		bytewise bool
+	}{
+		{"complete CJK line", strings.Repeat("界", 134) + "\n", 400, false},
+		{"streamed emoji", strings.Repeat("🙂", 101), 350, false},
+		{"partial UTF-8 writes", strings.Repeat("界🙂", 9), 5, true},
+		{"small limit", "界🙂ab", 1, true},
+		{"flush", "界🙂", 20, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := make(chan string, len(tc.text)+1)
+			chunker := NewChunker(ch, tc.limit)
+			if tc.bytewise {
+				for i := range len(tc.text) {
+					chunker.Write(tc.text[i : i+1])
+				}
+			} else {
+				chunker.Write(tc.text)
+			}
+			chunker.Flush()
+			close(ch)
+			var joined strings.Builder
+			for chunk := range ch {
+				if chunk == "" || !utf8.ValidString(chunk) {
+					t.Fatalf("invalid chunk: %q", chunk)
+				}
+				// A rune wider than the limit stays whole.
+				if len(chunk) > tc.limit && utf8.RuneCountInString(chunk) != 1 {
+					t.Fatalf("chunk exceeds %d bytes: %q", tc.limit, chunk)
+				}
+				joined.WriteString(chunk)
+			}
+			if got, want := joined.String(), strings.TrimSuffix(tc.text, "\n"); got != want {
+				t.Fatalf("text changed: got %q, want %q", got, want)
+			}
+		})
+	}
+}
 
 func TestChunker_SingleLine(t *testing.T) {
 	ch := make(chan string, 10)
@@ -18,6 +65,54 @@ func TestChunker_SingleLine(t *testing.T) {
 		}
 	default:
 		t.Error("expected message to be sent immediately for complete line")
+	}
+}
+
+func TestChunker_StripsTrailingCR(t *testing.T) {
+	ch := make(chan string, 10)
+	chunker := NewChunker(ch, 400)
+
+	chunker.Write("first line\r\n\r\nsecond")
+	chunker.Write("\r")
+	chunker.Write("\nthird\r")
+	chunker.Flush()
+	close(ch)
+
+	var got []string
+	for msg := range ch {
+		got = append(got, msg)
+	}
+	want := []string{"first line", "second", "third"}
+	if len(got) != len(want) {
+		t.Fatalf("got chunks %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("chunk[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestChunker_ContextCancellationUnblocksWritesAndFlush(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// Unbuffered channel with no consumer would deadlock without context-aware sends.
+	ch := make(chan string)
+	chunker := NewChunkerWithContext(ctx, ch, 10)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chunker.Write("line one\nline two\n" + strings.Repeat("word ", 50))
+		chunker.Flush()
+	}()
+
+	// Cancel shortly after Write blocks on the unbuffered channel.
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Chunker blocked after context cancellation")
 	}
 }
 
